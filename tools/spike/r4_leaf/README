@@ -1,0 +1,4 @@
+R4 probe (throwaway, no root): python3 -I leaf_rule.py build/trace_1k.kdraw  (also trace_10k.kdraw)
+Reads the raw trace, the running dyld shared cache (this boot's slide 0x1bbf4000 hardcoded in cache.py)
+and build/spike_target (the binary that was traced; exe slide is derived from the most common pc).
+Prints the rule's splice count against the spike's "link register points somewhere else" count.

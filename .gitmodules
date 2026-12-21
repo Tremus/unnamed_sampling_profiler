@@ -1,0 +1,3 @@
+[submodule "modules/CUI"]
+	path = modules/CUI
+	url = https://github.com/yappologistic/CUI
