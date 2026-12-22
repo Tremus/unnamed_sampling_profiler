@@ -1,4 +1,4 @@
-/* Filters of AggProfile (T2f): hide and collapse system libraries, fold import
+/* Filters of AggProfile: hide and collapse system libraries, fold import
  * stubs, name search, on a hand-built session and a table resolver. */
 #include <stdio.h>
 #include <string.h>

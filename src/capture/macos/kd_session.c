@@ -18,7 +18,7 @@ int kds_buffer_events(uint32_t ncpu)
     if (ncpu == 0) ncpu = 1;
     if (ncpu > 1024) ncpu = 1024;
     long n = KDS_BUF_EVENTS_BASE;
-    long kmin = ((long)ncpu + 16) * 4 * 2048; /* bsd/kern/kdebug.c, EXTRA_COPROC_COUNT 16 (R1) */
+    long kmin = ((long)ncpu + 16) * 4 * 2048; /* bsd/kern/kdebug.c, EXTRA_COPROC_COUNT 16 */
     long intr = (long)ncpu * KDS_BUF_EVENTS_PER_CPU;
     if (kmin > n) n = kmin;
     if (intr > n) n = intr;
@@ -49,7 +49,7 @@ void kds_build_typefilter(uint8_t bits[KD_TYPEFILTER_BYTES])
     allow(bits, DBG_PERF, PERF_GENERIC);
     allow(bits, DBG_PERF, PERF_CALLSTACK);
     allow(bits, DBG_PERF, PERF_LAZY);
-    /* R1: thread names and exec paths (strings), lost events, fork/exec/exit */
+    /* Thread names and exec paths (strings), lost events, fork/exec/exit */
     allow(bits, DBG_TRACE, DBG_TRACE_STRING);
     allow(bits, DBG_TRACE, DBG_TRACE_INFO);
     allow(bits, DBG_BSD, DBG_BSD_PROC);
@@ -85,9 +85,9 @@ static int logged(KdSession *s, const char *step, int err)
 /* kperf's action count can only grow: osfmk/kperf/action.c
  * kperf_action_set_count returns EINVAL for a count below the current one
  * ("TODO: allow shrinking") and kperf_reset leaves the count alone, so after
- * any tool set a larger count, asking for 2 fails until reboot (R7). The count
+ * any tool set a larger count, asking for 2 fails until reboot. The count
  * is a hidden sysctl, so ask upward from 2 to the kernel's maximum
- * (KD_ACTION_COUNT_MAX, 32: R7 saw 33 refused); the current count is accepted
+ * (KD_ACTION_COUNT_MAX, 32: 33 is refused on 27.0.1); the current count is accepted
  * as a no-op. Only actions 1 and 2 are configured; the others keep the empty
  * samplers kperf_reset gave them and do nothing. Any errno but EINVAL ends the
  * search (EBUSY: another tool is sampling). */

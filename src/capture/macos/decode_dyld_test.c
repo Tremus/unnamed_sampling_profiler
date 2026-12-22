@@ -1,4 +1,4 @@
-/* Tests of the module events (T1h): hand-built dyld kd_buf sequences through
+/* Tests of the module events: hand-built dyld kd_buf sequences through
  * the decoder, and decode_dyld.c's fork and at-attach paths. The recorded
  * traces are checked in tests/test_module_events.c. Kept in
  * src/capture/macos/ because it builds kd_bufs. */
@@ -20,7 +20,7 @@ static int failures;
 typedef struct {
     uint16_t type;
     uint64_t time, base, size;
-    uint32_t pid, flags;
+    uint32_t pid, flags, id_kind;
     uint8_t  uuid[16];
     char     path[1100];
 } Rec;
@@ -52,7 +52,8 @@ static void on_rec(void *ctx, const RecordHeader *h)
         r->size = e->size;
         r->pid = e->pid;
         r->flags = e->flags;
-        memcpy(r->uuid, e->uuid, 16);
+        r->id_kind = e->id_len == 16 ? e->id_kind : MODULE_ID_NONE;
+        memcpy(r->uuid, e->id, 16);
         if (e->path_len < sizeof r->path) memcpy(r->path, e->path, e->path_len);
         if (h->size != RECORD_PAD(sizeof *e + e->path_len)) s->order_ok = false;
     } else if (h->type == EVENT_CONTEXT_SWITCH) {
@@ -177,8 +178,8 @@ static size_t count_type(uint16_t type)
 
 /* ------------------------------------------------------------------ tests */
 
-/* A launch as dyld does it with the restart in the cache (R2, and the T1c
- * recordings): the on-disk dyld's load at the exec time, held ahead of what
+/* A launch as dyld does it with the restart in the cache (as in the recorded
+ * traces): the on-disk dyld's load at the exec time, held ahead of what
  * came between; its unload at the UNMAP; the in-cache dyld; the batch with
  * the region at the first cache image; dlopen and dlclose. */
 static void test_launch(void)
@@ -227,7 +228,7 @@ static void test_launch(void)
     CHECK(i_sw < g.n && g.r[i_sw].time == 1500);
     m = nth_module(0);
     CHECK(m && m->type == EVENT_MODULE_LOADED && m->time == 1000 && m->base == DISK_DYLD && m->pid == PID &&
-          strcmp(m->path, "/usr/lib/dyld") == 0 && (m->flags & MODULE_UUID_KNOWN) && m->uuid[0] == 0xD1 &&
+          strcmp(m->path, "/usr/lib/dyld") == 0 && (m->id_kind == MODULE_ID_MACHO_UUID) && m->uuid[0] == 0xD1 &&
           !(m->flags & MODULE_SHARED_CACHE));
     m = nth_module(1);
     CHECK(m && m->type == EVENT_MODULE_UNLOADED && m->time == 3002 && m->base == DISK_DYLD);
@@ -318,7 +319,7 @@ static void test_dyld_on_disk_and_no_cache_size(void)
     m = nth_module(3);
     CHECK(m && m->base == CACHE + 0x9000 && !(m->flags & MODULE_SHARED_CACHE));
     m = nth_module(4);
-    CHECK(m && m->base == 0x101000000ull && m->path[0] == 0 && (m->flags & MODULE_UUID_KNOWN));
+    CHECK(m && m->base == 0x101000000ull && m->path[0] == 0 && (m->id_kind == MODULE_ID_MACHO_UUID));
     CHECK(nth_module(5) == NULL);
     decode_destroy(d);
 }
@@ -396,8 +397,10 @@ static void note(DyldState *s, uint64_t base, uint64_t size, uint32_t flags, con
     e->base = base;
     e->size = size;
     e->pid = PID;
-    e->flags = flags | MODULE_AT_START | MODULE_UUID_KNOWN;
-    e->uuid[0] = 0x5A;
+    e->flags = flags | MODULE_AT_START;
+    e->id_kind = MODULE_ID_MACHO_UUID;
+    e->id_len = 16;
+    e->id[0] = 0x5A;
     e->path_len = (uint32_t)len;
     memcpy(e->path, path, len);
     dyld_note(s, e);
@@ -437,7 +440,7 @@ static void test_fork(void)
     static const uint64_t want[4] = { CACHE + 0x1000, MAIN, CACHE, 0x102000000ull };
     for (size_t i = 0; i < 4 && i < g.n; i++) {
         CHECK(g.r[i].type == EVENT_MODULE_LOADED && g.r[i].base == want[i] && g.r[i].pid == PID + 1);
-        CHECK(g.r[i].time == 30 && !(g.r[i].flags & MODULE_AT_START) && (g.r[i].flags & MODULE_UUID_KNOWN));
+        CHECK(g.r[i].time == 30 && !(g.r[i].flags & MODULE_AT_START) && g.r[i].id_kind == MODULE_ID_MACHO_UUID);
     }
     CHECK(g.n > 2 && (g.r[2].flags & MODULE_SHARED_CACHE) && g.r[2].size == CACHE_SZ && strcmp(g.r[2].path, CACHE_PATH) == 0);
     /* the child's cache image MAP sends no second region; its dlclose works */
@@ -481,7 +484,7 @@ static void test_hold_overflow(void)
     for (uint32_t i = 0; i < 150; i++) sched(1100 + i, TID); /* about 11 KB of slots */
     run(d);
     CHECK(count_type(EVENT_CONTEXT_SWITCH) == 150); /* the ring overflowed: released */
-    ev(5000, KD_EV_NEWTHREAD, TID, CTID, CHILD, 0, 0x88);   /* a child (T1f) */
+    ev(5000, KD_EV_NEWTHREAD, TID, CTID, CHILD, 0, 0x88);   /* a child */
     ev(5100, KD_EV_EXEC, CTID, CHILD, 0, 0, 0);             /* its hold, again at offset 0 */
     image(6000, TID, KD_EV_DYLD_UNMAP_A, DISK_DYLD, 0xD1, 1, 2, "/usr/lib/dyld");   /* target, too late */
     image(6100, CTID, KD_EV_DYLD_UNMAP_A, DISK_DYLD + 0x100000, 0xD2, 1, 2, "/usr/lib/dyld");

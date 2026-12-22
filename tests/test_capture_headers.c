@@ -1,10 +1,17 @@
 /* The capture and protocol headers must compile on their own: this file
  * includes them and nothing platform-specific (only the C library). */
 #include <stdio.h>
+#include <string.h>
 
+#include "base/os_user.h"
 #include "capture/backend.h"
 #include "capture/events.h"
+#include "helper/helper.h"
 #include "ipc/protocol.h"
+#include "ipc/transport.h"
+
+/* HelperConfig.belongs takes the connection's user. */
+static bool null_belongs(uint32_t pid, const OsUser *user) { (void)user; return pid == 1; }
 
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -56,8 +63,55 @@ int test_capture_headers(void)
     CHECK(s->h.size == 80);
     CHECK(buf[(offsetof(EventSample, frames) / 8) + 2] == 0x1000);
 
-    /* module flags are distinct bits */
-    CHECK((MODULE_UUID_KNOWN & MODULE_AT_START) == 0 && (MODULE_SHARED_CACHE & (MODULE_UUID_KNOWN | MODULE_AT_START)) == 0);
+    /* module flags are distinct bits; 0x0001 (version 1's MODULE_UUID_KNOWN) stays unused */
+    CHECK((MODULE_SHARED_CACHE & MODULE_AT_START) == 0 && ((MODULE_SHARED_CACHE | MODULE_AT_START) & 0x0001u) == 0);
+
+    /* lost flags are distinct bits; LOST_STACK (version 2) is 0x0008 */
+    CHECK(LOST_COUNT_KNOWN == 0x0001u && LOST_IN_KERNEL == 0x0002u && LOST_IN_HELPER == 0x0004u && LOST_STACK == 0x0008u);
+    CHECK((LOST_COUNT_KNOWN & LOST_IN_KERNEL) == 0 && (LOST_COUNT_KNOWN & LOST_IN_HELPER) == 0 &&
+          (LOST_COUNT_KNOWN & LOST_STACK) == 0 && (LOST_IN_KERNEL & LOST_IN_HELPER) == 0 &&
+          (LOST_IN_KERNEL & LOST_STACK) == 0 && (LOST_IN_HELPER & LOST_STACK) == 0);
+
+    /* protocol version 2: a module id with a kind */
+    CHECK(PROTOCOL_VERSION == 2);
+    CHECK(sizeof(EventModule) == 72 && offsetof(EventModule, path) == 72);
+    CHECK(offsetof(EventModule, id) == 32 && sizeof(((EventModule *)0)->id) == MODULE_ID_MAX);
+    CHECK(offsetof(EventModule, id_kind) == 52 && offsetof(EventModule, id_len) == 56);
+    CHECK(offsetof(EventModule, pid) == 60 && offsetof(EventModule, flags) == 64 && offsetof(EventModule, path_len) == 68);
+    CHECK(MODULE_ID_MAX == 20 && MODULE_ID_NONE == 0 && MODULE_ID_MACHO_UUID == 1 && MODULE_ID_PE == 2 &&
+          MODULE_ID_ELF_BUILD_ID == 3);
+    {
+        uint64_t mb[16] = { 0 };
+        EventModule *m = (EventModule *)mb;
+        m->h.type = EVENT_MODULE_LOADED;
+        m->id_kind = MODULE_ID_PE;
+        m->id_len = 8;
+        m->path_len = 5;
+        memcpy(m->path, "a.exe", 5);
+        m->h.size = (uint32_t)RECORD_PAD(sizeof *m + m->path_len);
+        CHECK(m->h.size == 80);
+    }
+
+    /* the hello's uid word is reserved now */
+    CHECK(sizeof(ProtoHello) == 24 && offsetof(ProtoHello, reserved) == 16 && sizeof(((ProtoHello *)0)->reserved) == 8);
+
+    /* a launch names its user by OsUser, opaque here */
+    {
+        OsUser u;
+        memset(&u, 0, sizeof u);
+        LaunchSpec spec;
+        memset(&spec, 0, sizeof spec);
+        spec.user = &u;
+        CHECK(spec.user == &u && sizeof(OsUser) == OS_USER_BYTES);
+        HelperConfig cfg;
+        memset(&cfg, 0, sizeof cfg);
+        cfg.user = &u;
+        cfg.belongs = null_belongs;
+        CHECK(cfg.belongs(1, cfg.user) && !cfg.belongs(2, cfg.user));
+        IpcConn c;
+        memset(&c, 0, sizeof c);
+        CHECK(c.ch == NULL && IPC_QUEUE_MIN > RECORD_SIZE_MAX && IPC_ENDPOINT_MAX >= 128);
+    }
 
     /* type ranges do not overlap */
     CHECK((int)EVENT_MESSAGE < (int)PROTO_HELLO && PROTO_REPLY < CMD_HELLO);

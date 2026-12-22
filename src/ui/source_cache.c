@@ -1,9 +1,10 @@
 #include "ui/source_cache.h"
 
-#include <pthread.h>
 #include <stdbool.h>
 #include <string.h>
-#include <time.h>
+
+#include "base/os_thread.h"
+#include "base/os_time.h"
 
 enum { SLOTS = 4, RETRY_MS = 2000 };
 
@@ -18,17 +19,22 @@ typedef struct {
     uint64_t     done_ms;  /* when a failure was recorded */
 } Slot;
 
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
-static Slot            g_slot[SLOTS];
-static uint64_t        g_tick;
-static bool            g_started;
+/* There is no static initialiser for an OsMutex: the first call makes both (os_once). */
+static OsOnce   g_once = OS_ONCE_INIT;
+static OsMutex  g_mu;
+static OsCond   g_cv;
+static bool     g_sync_ok;
+static Slot     g_slot[SLOTS];
+static uint64_t g_tick;
+static bool     g_started;
 
-static uint64_t now_ms(void)
+static void sync_init(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    g_sync_ok = os_mutex_init(&g_mu);
+    if (g_sync_ok && !os_cond_init(&g_cv)) {
+        os_mutex_destroy(&g_mu);
+        g_sync_ok = false;
+    }
 }
 
 /* The worker owns a slot's path and file while it is S_LOADING; the UI thread
@@ -36,21 +42,21 @@ static uint64_t now_ms(void)
 static void *worker(void *arg)
 {
     (void)arg;
-    pthread_mutex_lock(&g_mu);
+    os_mutex_lock(&g_mu);
     for (;;) {
         Slot *s = NULL;
         for (int i = 0; i < SLOTS; i++)
             if (g_slot[i].state == S_LOADING) { s = &g_slot[i]; break; }
-        if (!s) { pthread_cond_wait(&g_cv, &g_mu); continue; }
+        if (!s) { os_cond_wait(&g_cv, &g_mu); continue; }
         char path[SRC_MAX_PATH];
         memcpy(path, s->path, sizeof path);
-        pthread_mutex_unlock(&g_mu);
+        os_mutex_unlock(&g_mu);
         SourceFile f;
         SourceStatus st = source_file_read(path, &f);
-        pthread_mutex_lock(&g_mu);
+        os_mutex_lock(&g_mu);
         s->file = f;
         s->status = st;
-        s->done_ms = now_ms();
+        s->done_ms = os_mono_ms();
         s->state = st == SRC_OK ? S_READY : S_FAILED;   /* last: the UI reads it */
     }
     return NULL;
@@ -59,9 +65,9 @@ static void *worker(void *arg)
 static void start_worker_locked(void)
 {
     if (g_started) return;
-    pthread_t t;
-    if (pthread_create(&t, NULL, worker, NULL) == 0) {
-        pthread_detach(t);
+    OsThread t;
+    if (os_thread_start(&t, worker, NULL)) {
+        os_thread_detach(&t);
         g_started = true;
     }
 }
@@ -72,8 +78,10 @@ SourceCacheState source_cache_get(const char *path, const SourceFile **file, Sou
     *status = SRC_OK;
     SourceStatus pc = source_path_check(path);
     if (pc != SRC_OK) { *status = pc; return SRC_CACHE_FAILED; }
-    uint64_t now = now_ms();
-    pthread_mutex_lock(&g_mu);
+    os_once(&g_once, sync_init);
+    if (!g_sync_ok) { *status = SRC_IO; return SRC_CACHE_FAILED; }
+    uint64_t now = os_mono_ms();
+    os_mutex_lock(&g_mu);
     g_tick++;
     Slot *hit = NULL;
     for (int i = 0; i < SLOTS; i++)
@@ -86,7 +94,7 @@ SourceCacheState source_cache_get(const char *path, const SourceFile **file, Sou
             if (now - hit->done_ms >= RETRY_MS) {
                 hit->state = S_LOADING;
                 start_worker_locked();
-                pthread_cond_signal(&g_cv);
+                os_cond_signal(&g_cv);
             } else { *status = hit->status; r = SRC_CACHE_FAILED; }
         }
     } else {
@@ -110,20 +118,22 @@ SourceCacheState source_cache_get(const char *path, const SourceFile **file, Sou
                 memset(v, 0, sizeof *v);
                 *status = SRC_IO;
                 r = SRC_CACHE_FAILED;
-            } else pthread_cond_signal(&g_cv);
+            } else os_cond_signal(&g_cv);
         }
     }
-    pthread_mutex_unlock(&g_mu);
+    os_mutex_unlock(&g_mu);
     return r;
 }
 
 void source_cache_clear(void)
 {
-    pthread_mutex_lock(&g_mu);
+    os_once(&g_once, sync_init);
+    if (!g_sync_ok) return;
+    os_mutex_lock(&g_mu);
     for (int i = 0; i < SLOTS; i++) {
         if (g_slot[i].state == S_LOADING) continue;
         source_file_free(&g_slot[i].file);
         memset(&g_slot[i], 0, sizeof g_slot[i]);
     }
-    pthread_mutex_unlock(&g_mu);
+    os_mutex_unlock(&g_mu);
 }

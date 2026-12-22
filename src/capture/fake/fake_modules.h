@@ -12,7 +12,7 @@
  * point into a function (offset + a small delta), never to its first byte
  * unless noted. The target's and the child's main executables sit at the same
  * base on purpose: an address means a module only together with a process and
- * a time (plan 5.4.5). */
+ * a time. */
 
 typedef enum {
     FAKE_MOD_TARGET = 0, /* the launched program, pid FAKE_PID_TARGET */
@@ -50,7 +50,7 @@ typedef struct {
     const char *path;
     uint64_t    base;
     uint64_t    size;
-    uint8_t     uuid[16]; /* distinct per module, never all zero */
+    uint8_t     id[16];   /* MODULE_ID_MACHO_UUID, 16 bytes; distinct per module, never all zero */
 } FakeModule;
 
 typedef struct {
@@ -101,9 +101,9 @@ FakeFuncId fake_func_find(FakeModuleId module, uint64_t addr);
 /* Index of the stub holding addr in module `module`, or -1. */
 int fake_stub_find(FakeModuleId module, uint64_t addr);
 
-/* Module by path (len bytes, not NUL-terminated) or by 16-byte UUID, as an
- * EventModule carries them; FAKE_MOD_COUNT when unknown. */
+/* Module by path (len bytes, not NUL-terminated) or by id (kind, length and
+ * bytes), as an EventModule carries them; FAKE_MOD_COUNT when unknown. */
 FakeModuleId fake_module_by_path(const char *path, size_t len);
-FakeModuleId fake_module_by_uuid(const uint8_t uuid[16]);
+FakeModuleId fake_module_by_id(uint32_t id_kind, uint32_t id_len, const uint8_t *id);
 
 #endif

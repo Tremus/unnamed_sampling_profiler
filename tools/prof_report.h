@@ -6,7 +6,7 @@
 
 #include "capture/events.h"
 
-/* prof-dump's report state (one per process) fed with plan 4.6 events, and
+/* prof-dump's report state (one per process) fed with stream events (events.h), and
  * the printed report. Split from prof_dump.c so tests can replay a recorded
  * trace into it. */
 void prof_report_event(const RecordHeader *h);

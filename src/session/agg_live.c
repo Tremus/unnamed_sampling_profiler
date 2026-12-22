@@ -1,5 +1,5 @@
 /* Live results: incremental folding on the UI thread and rebuilds on a worker
- * (plan 4.4, 4.7, T2g). See agg_live.h.
+ * See agg_live.h.
  *
  * Handover. The UI posts a LiveJob (the query copied into the job's own
  * arena) under the lock; the worker takes it, builds, releases the job and
@@ -16,9 +16,9 @@
  * A provisional answer given at generation g means the module was not
  * published at g, so its publication advances the generation past watch_gen;
  * the result is then rebuilt. */
-#include <pthread.h>
 #include <string.h>
 
+#include "base/os_thread.h"
 #include "session/agg_live.h"
 
 #define WATCH_NONE UINT64_MAX
@@ -47,10 +47,10 @@ struct AggLive {
     AggLiveNotify      notify;
     void              *user;
 
-    pthread_t          thread;
-    pthread_mutex_t    lock;
-    pthread_cond_t     wake;      /* worker: a job or quit */
-    pthread_cond_t     idle;      /* UI: no job and not building */
+    OsThread           thread;
+    OsMutex            lock;
+    OsCond             wake;      /* worker: a job or quit */
+    OsCond             idle;      /* UI: no job and not building */
     LiveJob           *job;       /* lock */
     bool               building;  /* lock */
     bool               quit;      /* lock */
@@ -242,11 +242,11 @@ static void post(AggLive *l, uint64_t serial)
     j->win_end = l->win_end;
     j->width_px = l->width_px;
     j->func = l->func;
-    pthread_mutex_lock(&l->lock);
+    os_mutex_lock(&l->lock);
     LiveJob *old = l->job;
     l->job = j;
-    pthread_cond_signal(&l->wake);
-    pthread_mutex_unlock(&l->lock);
+    os_cond_signal(&l->wake);
+    os_mutex_unlock(&l->lock);
     job_free(old);
 }
 
@@ -294,17 +294,17 @@ static void *worker_main(void *arg)
 {
     AggLive *l = arg;
     for (;;) {
-        pthread_mutex_lock(&l->lock);
+        os_mutex_lock(&l->lock);
         while (!l->job && !l->quit)
-            pthread_cond_wait(&l->wake, &l->lock);
+            os_cond_wait(&l->wake, &l->lock);
         if (l->quit) {
-            pthread_mutex_unlock(&l->lock);
+            os_mutex_unlock(&l->lock);
             break;
         }
         LiveJob *j = l->job;
         l->job = NULL;
         l->building = true;
-        pthread_mutex_unlock(&l->lock);
+        os_mutex_unlock(&l->lock);
 
         AggStatus st;
         LiveOffer *o = build(l, j, &st);
@@ -318,11 +318,11 @@ static void *worker_main(void *arg)
         }
         atomic_store_release_u64(&l->builds, atomic_load_acquire_u64(&l->builds) + 1u);
 
-        pthread_mutex_lock(&l->lock);
+        os_mutex_lock(&l->lock);
         l->building = false;
         if (!l->job)
-            pthread_cond_broadcast(&l->idle);
-        pthread_mutex_unlock(&l->lock);
+            os_cond_broadcast(&l->idle);
+        os_mutex_unlock(&l->lock);
         if (o && l->notify)
             l->notify(l->user);
     }
@@ -357,14 +357,14 @@ AggLive *agg_live_create(AggLiveKind kind, const Session *s, const AggResolver *
     l->user = user;
     l->cur_watch = WATCH_NONE;
     l->latest = 1;
-    bool lock = pthread_mutex_init(&l->lock, NULL) == 0;
-    bool wake = pthread_cond_init(&l->wake, NULL) == 0;
-    bool idle = pthread_cond_init(&l->idle, NULL) == 0;
-    if (lock && wake && idle && pthread_create(&l->thread, NULL, worker_main, l) == 0)
+    bool lock = os_mutex_init(&l->lock);
+    bool wake = os_cond_init(&l->wake);
+    bool idle = os_cond_init(&l->idle);
+    if (lock && wake && idle && os_thread_start(&l->thread, worker_main, l))
         return l;
-    if (lock) pthread_mutex_destroy(&l->lock);
-    if (wake) pthread_cond_destroy(&l->wake);
-    if (idle) pthread_cond_destroy(&l->idle);
+    if (lock) os_mutex_destroy(&l->lock);
+    if (wake) os_cond_destroy(&l->wake);
+    if (idle) os_cond_destroy(&l->idle);
     arena_release(&l->qarena);
     arena_release(&a);
     return NULL;
@@ -390,12 +390,12 @@ static void release_cur(AggLive *l)
 static void quiesce(AggLive *l)
 {
     bump_serial(l);
-    pthread_mutex_lock(&l->lock);
+    os_mutex_lock(&l->lock);
     LiveJob *old = l->job;
     l->job = NULL;
     while (l->building)
-        pthread_cond_wait(&l->idle, &l->lock);
-    pthread_mutex_unlock(&l->lock);
+        os_cond_wait(&l->idle, &l->lock);
+    os_mutex_unlock(&l->lock);
     job_free(old);
     LiveOffer *o = agg_slot_take(&l->slot);
     if (o)
@@ -408,17 +408,17 @@ void agg_live_destroy(AggLive *l)
     if (!l)
         return;
     quiesce(l);
-    pthread_mutex_lock(&l->lock);
+    os_mutex_lock(&l->lock);
     l->quit = true;
-    pthread_cond_signal(&l->wake);
-    pthread_mutex_unlock(&l->lock);
-    pthread_join(l->thread, NULL);
+    os_cond_signal(&l->wake);
+    os_mutex_unlock(&l->lock);
+    os_thread_join(&l->thread);
     LiveOffer *o = agg_slot_take(&l->slot);
     if (o)
         kind_release(l->kind, o->result);
-    pthread_mutex_destroy(&l->lock);
-    pthread_cond_destroy(&l->wake);
-    pthread_cond_destroy(&l->idle);
+    os_mutex_destroy(&l->lock);
+    os_cond_destroy(&l->wake);
+    os_cond_destroy(&l->idle);
     arena_release(&l->qarena);
     Arena a = l->arena;
     arena_release(&a);
@@ -457,12 +457,12 @@ void agg_live_set_func(AggLive *l, const AggFuncKey *func)
     release_cur(l);
     uint64_t serial = bump_serial(l);
     if (!func) { /* nothing to build: forget a queued build of the old function */
-        pthread_mutex_lock(&l->lock);
+        os_mutex_lock(&l->lock);
         LiveJob *old = l->job;
         l->job = NULL;
         if (!l->building)
-            pthread_cond_broadcast(&l->idle);
-        pthread_mutex_unlock(&l->lock);
+            os_cond_broadcast(&l->idle);
+        os_mutex_unlock(&l->lock);
         job_free(old);
         return;
     }
@@ -497,18 +497,18 @@ void agg_live_rebuild(AggLive *l)
 
 bool agg_live_busy(AggLive *l)
 {
-    pthread_mutex_lock(&l->lock);
+    os_mutex_lock(&l->lock);
     bool b = l->job || l->building;
-    pthread_mutex_unlock(&l->lock);
+    os_mutex_unlock(&l->lock);
     return b;
 }
 
 void agg_live_wait_idle(AggLive *l)
 {
-    pthread_mutex_lock(&l->lock);
+    os_mutex_lock(&l->lock);
     while (l->job || l->building)
-        pthread_cond_wait(&l->idle, &l->lock);
-    pthread_mutex_unlock(&l->lock);
+        os_cond_wait(&l->idle, &l->lock);
+    os_mutex_unlock(&l->lock);
 }
 
 const void *agg_live_current(const AggLive *l) { return l->cur; }

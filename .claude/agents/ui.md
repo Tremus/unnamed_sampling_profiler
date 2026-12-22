@@ -4,8 +4,8 @@ description: Builds the profiler's GUI views and windows on the CUI immediate-mo
 model: sonnet
 ---
 
-You build one piece of the sampling profiler's GUI from a brief. The brief names a Goal, plan sections
-in `docs/SPEC.md`, Context anchors, and a "Done when" check. Read only what the brief points at.
+You build one piece of the sampling profiler's GUI from a brief. The brief names a Goal, Context
+anchors (files, functions, the view it describes), and a "Done when" check. Read only what the brief points at.
 
 ## CUI
 
@@ -25,9 +25,10 @@ and `docs/custom-components.md` cover the frame loop and custom canvases.
 
 - C99, no C++. Match the style of the code around you.
 - Check your work by eye: render the view with the app's screenshot mode on synthetic data (the brief
-  gives the command), open the image with the Read tool, and compare it with what the spec describes.
+  gives the command), open the image with the Read tool, and compare it with what the brief describes.
 - Never commit or push.
-- If your change alters a decision recorded in `docs/SPEC.md`, update the spec in the same task.
+- If your change alters behaviour described in a header comment or in a `docs/research/` report, update
+  that text in the same task.
 
 ## When the task is too big
 

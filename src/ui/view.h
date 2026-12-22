@@ -9,7 +9,7 @@
 #include "session/session.h"
 #include "ui/view_state.h"
 
-/* The view interface (plan 4.9). One file and one draw function per view.
+/* The view interface. One file and one draw function per view.
  * Everything a view needs arrives in a ViewCtx; everything shared between
  * views lives in the ViewState inside it. A view keeps no copy of model data:
  * it reads the aggregates in the context and draws them again each frame. */
@@ -23,7 +23,7 @@
  * first build arrives; all stay valid until the end of the frame (the app
  * folds and swaps only at the start of the next). A result whose h.serial is
  * not state->query serial of the same generation is the previous query's: it
- * is fine to draw while the new one builds (plan 4.4). */
+ * is fine to draw while the new one builds. */
 typedef struct ViewCtx {
     cui_ctx              *ui;
     ViewState            *state;
@@ -35,7 +35,7 @@ typedef struct ViewCtx {
     const AggWaits       *waits;     /* waits (always waiting mode) */
     const AggChart       *chart;     /* flame chart */
     const AggTimeline    *timeline;  /* timeline and its CPU graph */
-    const AggSource      *source;    /* per-address hits of the selected function (AGG_LIVE_SOURCE, T4l); NULL until built; may be of a previous selection: compare func */
+    const AggSource      *source;    /* per-address hits of the selected function (AGG_LIVE_SOURCE); NULL until built; may be of a previous selection: compare func */
     struct Feed          *feed;      /* the helper connection: feed_send, feed_state, feed_last_reply (feed.h); NULL in no view run */
     bool                  screenshot; /* offscreen deterministic run: views read and write no user files and show synthetic data */
     uint32_t              rate_hz;    /* the sample rate chosen on the toolbar, for the next capture */

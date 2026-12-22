@@ -1,4 +1,4 @@
-/* The selftest's runs and claims (selftest.h, T5c). Platform-neutral: only
+/* The selftest's runs and claims (selftest.h). Platform-neutral: only
  * the Backend interface and the event stream. Fixed tables: this is a
  * diagnostic, a full table is counted and reported, never grown. */
 #define _POSIX_C_SOURCE 200809L
@@ -7,8 +7,9 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
+#include "base/os_thread.h"
+#include "base/os_time.h"
 #include "capture/events.h"
 
 #define ST_THREADS 512
@@ -30,8 +31,10 @@ typedef struct {
     uint32_t pid;
     uint64_t on_since; /* 0: off CPU or unknown */
     uint64_t on_ns;
+    bool     switched; /* a switch of it seen (else it ran from the start) */
+    uint16_t out_reason; /* SwitchReason of its last switch-out */
     uint64_t samples, wait_samples;
-    uint64_t wait_known_ns, wait_begin; /* T5e: known wait time, earliest begin (0: none) */
+    uint64_t wait_known_ns, wait_begin; /* known wait time, earliest begin (0: none) */
     uint64_t hits[ST_FN_COUNT]; /* samples of either kind with a frame in the function */
     uint64_t wakeups, wakeups_intr;
     StWaker  wakers[ST_WAKERS]; /* outside interrupts */
@@ -52,7 +55,7 @@ typedef struct {
 
 typedef struct {
     const SelftestEnv *env;
-    uint32_t pid, rate_hz;
+    uint32_t pid, rate_hz, started_rate;
     StThread th[ST_THREADS];
     int      nth;
     uint64_t th_over;
@@ -62,14 +65,17 @@ typedef struct {
     StMod    mods[ST_MODS];
     int      nmods;
     uint64_t on_cpu, on_cpu_target, on_cpu_hit, wait_samples, wait_target;
+    uint64_t wait_preempted; /* the target's wait samples after a preemption */
     uint64_t sin, sqrt;
     uint64_t switches, wakeups, lost, lost_kernel, samples_before_lost, samples_after_lost;
+    uint64_t lost_stack, lost_stack_samples; /* LOST_STACK records, apart from lost: not a gap */
+    uint64_t lost_on_cpu; /* of those, on-CPU samples (env->lost_on_cpu; 0 without it) */
     uint64_t execs_target, no_inspection, messages;
     bool     module_seen, module_at_start, module_from_stream;
     bool     started, stopped;
     uint32_t stop_reason;
     uint64_t t_first, t_last;
-    uint64_t csw; /* the OS's count of the target's context switches, 0 unknown (T5e) */
+    uint64_t csw; /* the OS's count of the target's context switches, 0 unknown */
 } StCheck;
 
 typedef struct {
@@ -176,7 +182,8 @@ static void on_module(StCheck *c, const EventModule *m, bool loaded)
             if (c->mods[i].pid == m->pid && c->mods[i].base == m->base && c->mods[i].live) c->mods[i].live = false;
         return;
     }
-    if (!(m->flags & MODULE_UUID_KNOWN) || memcmp(m->uuid, c->env->uuid, 16) != 0) return;
+    if (m->id_kind == MODULE_ID_NONE || m->id_kind != c->env->id_kind || m->id_len != c->env->id_len ||
+        memcmp(m->id, c->env->id, m->id_len) != 0) return;
     if (m->pid == c->pid) {
         c->module_seen = true;
         if (m->flags & MODULE_AT_START) c->module_at_start = true;
@@ -211,7 +218,12 @@ static void on_event(StCheck *c, const RecordHeader *h)
                 if (mask & (1u << f)) t->hits[f]++;
         if (s->kind == SAMPLE_WAIT) {
             c->wait_samples++;
-            if (s->pid == c->pid) c->wait_target++;
+            if (s->pid == c->pid) {
+                c->wait_target++;
+                /* Windows sends one at every switch-in, a preempted thread's
+                 * too (its wait is the time it stood ready) */
+                if (c->env->waits_at_every_switch_in && t && t->out_reason == SWITCH_PREEMPTED) c->wait_preempted++;
+            }
             if (t) t->wait_samples++;
             if (t && !(s->flags & SAMPLE_WAIT_UNKNOWN)) {
                 uint64_t begin = s->time_ns > s->wait_ns ? s->time_ns - s->wait_ns : 1;
@@ -238,10 +250,24 @@ static void on_event(StCheck *c, const RecordHeader *h)
         const EventContextSwitch *e = (const EventContextSwitch *)(const void *)h;
         if (h->size < sizeof *e) return;
         c->switches++;
-        if (e->out_tid) off_cpu(thread_get(c, e->out_tid, 0), e->time_ns);
+        if (e->out_tid) {
+            /* switched out with no switch seen before: on the CPU since the
+             * capture began (a thread running at an attach) */
+            StThread *t = thread_get(c, e->out_tid, 0);
+            if (c->env->on_cpu_from_start && t && !t->switched && !t->on_since)
+                t->on_since = c->t_first ? c->t_first : 1;
+            off_cpu(t, e->time_ns);
+            if (t) {
+                t->switched = true;
+                t->out_reason = e->reason;
+            }
+        }
         if (e->in_tid) {
             StThread *t = thread_get(c, e->in_tid, 0);
-            if (t) t->on_since = e->time_ns ? e->time_ns : 1;
+            if (t) {
+                t->on_since = e->time_ns ? e->time_ns : 1;
+                t->switched = true;
+            }
         }
         break;
     }
@@ -285,6 +311,11 @@ static void on_event(StCheck *c, const RecordHeader *h)
     case EVENT_LOST: {
         const EventLost *l = (const EventLost *)(const void *)h;
         if (h->size < sizeof *l) return;
+        if (l->flags & LOST_STACK) { /* samples whose user stack never came (Windows): no "no loss" fail */
+            c->lost_stack++;
+            c->lost_stack_samples += l->count;
+            return;
+        }
         c->lost++;
         if (l->flags & LOST_IN_KERNEL) c->lost_kernel++;
         break;
@@ -293,7 +324,7 @@ static void on_event(StCheck *c, const RecordHeader *h)
         const EventCaptureStarted *e = (const EventCaptureStarted *)(const void *)h;
         if (h->size < sizeof *e) return;
         c->started = true;
-        c->rate_hz = e->rate_hz;
+        c->rate_hz = c->started_rate = e->rate_hz;
         break;
     }
     case EVENT_CAPTURE_STATE: {
@@ -469,7 +500,7 @@ static void claim_wait_stacks(StOut *o, StCheck *c)
 static void claim_module(StOut *o, const StCheck *c)
 {
     bool ok = c->module_seen && c->on_cpu_target && c->on_cpu_hit * 10 >= c->on_cpu_target * 8;
-    say(o, ok ? V_PASS : V_FAIL, "module", "workload module (by UUID) %s in the target; %llu of %llu on-CPU samples "
+    say(o, ok ? V_PASS : V_FAIL, "module", "workload module (by id) %s in the target; %llu of %llu on-CPU samples "
         "in a workload function (want at least 80%%)", c->module_seen ? "loaded" : "NOT seen",
         (unsigned long long)c->on_cpu_hit, (unsigned long long)c->on_cpu_target);
 }
@@ -481,7 +512,7 @@ static void claim_stopped(StOut *o, const StCheck *c)
         "no EVENT_CAPTURE_STOPPED (reason %u)", c->stop_reason);
 }
 
-/* T5e: what the workload can produce bounds the waits and switches (selftest.h). */
+/* What the workload can produce bounds the waits and switches (selftest.h). */
 static void claims_bounds(StOut *o, const StCheck *c, StRun run)
 {
     const SelftestEnv *e = o->env;
@@ -499,9 +530,15 @@ static void claims_bounds(StOut *o, const StCheck *c, StRun run)
     bool rated = run != ST_RUN_LOST && e->sleep_min_ns;
     uint64_t rate_max = rated ? 4 * (span / e->sleep_min_ns) + 100 : 0;
     uint64_t csw_max = c->csw ? c->csw + c->csw / 50 + 64 : 0;
-    bool ok = time_ok && (!rated || c->wait_target <= rate_max) && (!c->csw || c->wait_target <= csw_max);
-    char by_rate[96] = "", by_csw[96] = "";
-    if (rated)
+    /* the cycle bounds blocking waits: those after a preemption are not its */
+    uint64_t blocking = c->wait_target - c->wait_preempted;
+    bool ok = time_ok && (!rated || blocking <= rate_max) && (!c->csw || c->wait_target <= csw_max);
+    char by_rate[128] = "", by_csw[96] = "";
+    if (rated && c->wait_preempted)
+        snprintf(by_rate, sizeof by_rate, "; %llu after a preemption, the other %llu at most %llu by the workload's "
+                 "cycle", (unsigned long long)c->wait_preempted, (unsigned long long)blocking,
+                 (unsigned long long)rate_max);
+    else if (rated)
         snprintf(by_rate, sizeof by_rate, "; at most %llu by the workload's cycle", (unsigned long long)rate_max);
     if (c->csw)
         snprintf(by_csw, sizeof by_csw, "; at most %llu by the OS's %llu context switches", (unsigned long long)csw_max,
@@ -520,11 +557,34 @@ static void claims_bounds(StOut *o, const StCheck *c, StRun run)
         (unsigned long long)sw_max, (unsigned long long)c->csw);
 }
 
-static void claims_launch(StOut *o, StCheck *c)
+/* A RATE_HZ_MAX request runs at the backend's top rate, and delivers it. */
+static void claim_rate(StOut *o, const StCheck *c)
+{
+    uint64_t ns = 0;
+    for (int i = 0; i < c->nth; i++)
+        if (c->th[i].pid == c->pid) ns += c->th[i].on_ns;
+    uint32_t top = o->env->rate_top_hz;
+    double real = o->env->rate_top_real_hz > 0 ? o->env->rate_top_real_hz : (double)top;
+    double predicted = (double)ns / 1e9 * real;
+    /* taken: delivered, plus those given up without a user stack (whether
+     * the system samples at the rate it reports, not stack delivery) */
+    uint64_t taken = c->on_cpu_target + c->lost_on_cpu;
+    double ratio = predicted > 0 ? (double)taken / predicted : 0;
+    double delivered = predicted > 0 ? (double)c->on_cpu_target / predicted : 0;
+    bool ok = c->started_rate == top && predicted >= 50 && ratio >= 0.95;
+    say(o, ok ? V_PASS : V_FAIL, "rate", "%u Hz asked, %u Hz in effect (want %u); %llu on-CPU samples taken (%llu "
+        "delivered + %llu on-CPU dropped without a user stack) against %.0f at %.1f Hz (ratio %.3f, want at least 0.95; "
+        "delivered alone %.3f)", RATE_HZ_MAX, c->started_rate, top, (unsigned long long)taken,
+        (unsigned long long)c->on_cpu_target, (unsigned long long)c->lost_on_cpu, predicted, real, ratio,
+        delivered);
+}
+
+static void claims_launch(StOut *o, StCheck *c, StRun run)
 {
     const StThread *cb = top_thread(c, ST_FN_CALLBACK, NULL);
     const StThread *wt = top_thread(c, ST_FN_WAITER, cb);
     claim_samples(o, c);
+    if (run == ST_RUN_10K && o->env->rate_top_hz) claim_rate(o, c);
     claim_profile(o, c);
     claim_wakeups(o, c, cb, wt);
     claim_interrupts(o, cb);
@@ -565,7 +625,7 @@ static void claims_attach(StOut *o, const StCheck *c)
     else
         say(o, V_SKIP, "exec", "no trigger: the target does not exec");
     bool mod_ok = c->module_seen && (!e->attach_refused || (c->module_from_stream && !c->module_at_start));
-    say(o, mod_ok ? V_PASS : V_FAIL, "own module", "workload module (by UUID): %s%s%s; %llu of %llu on-CPU samples "
+    say(o, mod_ok ? V_PASS : V_FAIL, "own module", "workload module (by id): %s%s%s; %llu of %llu on-CPU samples "
         "in a workload function", c->module_seen ? "found" : "NOT found",
         c->module_from_stream ? ", from the trace stream" : "", c->module_at_start ? ", at attach" : "",
         (unsigned long long)c->on_cpu_hit, (unsigned long long)c->on_cpu_target);
@@ -577,18 +637,9 @@ static void claims_attach(StOut *o, const StCheck *c)
 
 /* ---------------------------------------------------------------- runs */
 
-static uint64_t mono_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
+static uint64_t mono_ms(void) { return os_mono_ms(); }
 
-static void sleep_ms(uint32_t ms)
-{
-    struct timespec ts = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
-    while (nanosleep(&ts, &ts) != 0) {}
-}
+static void sleep_ms(uint32_t ms) { os_sleep_ms(ms); }
 
 static bool interrupted(const SelftestEnv *e) { return e->interrupted && *e->interrupted; }
 
@@ -624,7 +675,7 @@ static bool drain_to_end(Backend *b, StCheck *c, uint32_t ms)
     }
 }
 
-/* T5g: the status, and the failing call and errno when the env knows them. */
+/* The status, and the failing call and errno when the env knows them. */
 static const char *start_why(const SelftestEnv *e, const Backend *b, BackendStatus st)
 {
     static char buf[320];
@@ -634,19 +685,28 @@ static const char *start_why(const SelftestEnv *e, const Backend *b, BackendStat
     return buf;
 }
 
-static const char *const run_title[ST_RUN_COUNT] = {
-    "launch, 1000 Hz, wait stacks",
-    "launch, 10000 Hz, wait stacks",
-    "forced lost events: small trace buffer, reading stalled mid-run",
-    "attach to a process that refuses debuggers",
-};
+static const char *run_title(const SelftestEnv *e, StRun run)
+{
+    static char buf[96];
+    switch (run) {
+    case ST_RUN_1K: return "launch, 1000 Hz, wait stacks";
+    case ST_RUN_10K:
+        if (!e->rate_top_hz) return "launch, 10000 Hz, wait stacks";
+        snprintf(buf, sizeof buf, "launch, 10000 Hz asked (%u Hz expected in effect), wait stacks", e->rate_top_hz);
+        return buf;
+    case ST_RUN_LOST: return "forced lost events: small trace buffer, reading stalled mid-run";
+    case ST_RUN_ATTACH:
+        return e->attach_refused ? "attach to a process that refuses debuggers" : "attach to a running process";
+    default: return "?";
+    }
+}
 
 /* Returns 3 when the session is in use, else 0. */
 static int do_run(StOut *o, StCheck *c, StRun run)
 {
     const SelftestEnv *e = o->env;
     FILE *f = e->out;
-    fprintf(f, "\n== %s ==\n", run_title[run]);
+    fprintf(f, "\n== %s ==\n", run_title(e, run));
     LaunchSpec spec;
     memset(&spec, 0, sizeof spec);
     const char *why = "no workload";
@@ -654,7 +714,8 @@ static int do_run(StOut *o, StCheck *c, StRun run)
         say(o, V_SKIP, "run", "%s", why);
         return 0;
     }
-    CaptureConfig cfg = { run == ST_RUN_1K || run == ST_RUN_ATTACH ? 1000u : 10000u, CAPTURE_WAIT_STACKS };
+    /* The workload's user (LaunchSpec.user) is the user the capture serves. */
+    CaptureConfig cfg = { run == ST_RUN_1K || run == ST_RUN_ATTACH ? 1000u : 10000u, CAPTURE_WAIT_STACKS, spec.user };
     BackendStatus st = BACKEND_OK;
     uint32_t pid = 0;
     Backend *b = NULL;
@@ -667,9 +728,10 @@ static int do_run(StOut *o, StCheck *c, StRun run)
             say(o, V_FAIL, "backend", "could not create the launching backend: %s", status_text(st));
             return 0;
         }
-        CaptureConfig lc = { RATE_HZ_MIN, 0 };
+        CaptureConfig lc = { RATE_HZ_MIN, 0, spec.user };
         st = l->ops->launch(l, &lc, &spec, &pid);
         const char *why = st == BACKEND_OK ? "" : start_why(e, l, st);
+        if (st == BACKEND_OK && e->started) e->started(e->ctx, pid);
         if (st == BACKEND_OK) {
             l->ops->stop(l);
             if (!drain_to_end(l, NULL, DRAIN_MS)) fprintf(f, "  note: the launching capture did not end in time\n");
@@ -684,6 +746,7 @@ static int do_run(StOut *o, StCheck *c, StRun run)
     } else {
         b = e->create(e->ctx, run, &st);
         if (b) st = b->ops->launch(b, &cfg, &spec, &pid);
+        if (b && st == BACKEND_OK && e->started) e->started(e->ctx, pid);
     }
     if (!b || st != BACKEND_OK) {
         say(o, V_FAIL, run == ST_RUN_ATTACH ? "attach" : "launch", "%s", start_why(e, b, st));
@@ -731,15 +794,24 @@ static int do_run(StOut *o, StCheck *c, StRun run)
         if (stop_sent && now >= give_up) break;
     }
     double secs = (double)(mono_ms() - t0) / 1e3;
+    c->lost_on_cpu = e->lost_on_cpu ? e->lost_on_cpu(e->ctx, b) : 0;
     b->ops->destroy(b);
     if (e->reap) c->csw = e->reap(e->ctx, pid);
-    for (int i = 0; i < c->nth; i++) off_cpu(&c->th[i], c->t_last);
+    for (int i = 0; i < c->nth; i++) {
+        StThread *t = &c->th[i];
+        /* samples and no switch at all: on the CPU the whole capture */
+        if (e->on_cpu_from_start && !t->switched && !t->on_since && t->samples)
+            t->on_since = c->t_first ? c->t_first : 1;
+        off_cpu(t, c->t_last);
+    }
 
     fprintf(f, "  target pid %u, %.2f s, %llu on-CPU and %llu wait samples (target: %llu, %llu), %llu switches, "
-            "%llu wake-ups, %llu lost records, stop reason %u%s\n", pid, secs, (unsigned long long)c->on_cpu,
+            "%llu wake-ups, %llu lost records, %llu samples dropped without a user stack (%llu records), "
+            "stop reason %u%s\n", pid, secs, (unsigned long long)c->on_cpu,
             (unsigned long long)c->wait_samples, (unsigned long long)c->on_cpu_target,
             (unsigned long long)c->wait_target, (unsigned long long)c->switches, (unsigned long long)c->wakeups,
-            (unsigned long long)c->lost, c->stop_reason, stop_sent ? " (stopped by the selftest)" : "");
+            (unsigned long long)c->lost, (unsigned long long)c->lost_stack_samples,
+            (unsigned long long)c->lost_stack, c->stop_reason, stop_sent ? " (stopped by the selftest)" : "");
     if (c->th_over || c->sites_over)
         fprintf(f, "  tables full: %llu thread events, %llu wait stacks not counted\n",
                 (unsigned long long)c->th_over, (unsigned long long)c->sites_over);
@@ -748,7 +820,7 @@ static int do_run(StOut *o, StCheck *c, StRun run)
 
     if (run == ST_RUN_LOST) claims_lost(o, c);
     else if (run == ST_RUN_ATTACH) claims_attach(o, c);
-    else claims_launch(o, c);
+    else claims_launch(o, c, run);
     claims_bounds(o, c, run);
     return 0;
 }
@@ -759,7 +831,7 @@ int selftest_run(const SelftestEnv *env, SelftestResult *res)
     memset(&o, 0, sizeof o);
     o.env = env;
     FILE *f = env->out;
-    fprintf(f, "profiler-helper selftest (plan 5.3)\n");
+    fprintf(f, "profiler-helper selftest\n");
     fprintf(f, "system: %s\n", env->system ? env->system : "unknown");
     fprintf(f, "backend: %s\n", env->backend_name ? env->backend_name : "?");
     StCheck *c = calloc(1, sizeof *c);

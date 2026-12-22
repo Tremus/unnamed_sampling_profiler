@@ -1,6 +1,6 @@
 # Sampling profiler
 
-Plan: `docs/SPEC.md`. Task list: `docs/SPEC_TASKS.md`.
+Research reports (file formats, kernel event layouts, platform quirks): `docs/research/`.
 
 ## Build
 
@@ -9,8 +9,17 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j8
 ctest --test-dir build --output-on-failure
 ```
 
-Binaries land in `build/`: `profiler` (GUI), `profiler-helper` (root capture helper), `prof_tests`,
-and on macOS `kperf_spike` and `spike_target` (throwaway spike, `tools/spike/`).
+Windows (clang-cl only; `cl` is refused). From a plain command prompt with LLVM's `bin` and `ninja` on
+`PATH`, no developer shell:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Debug && cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Binaries land in `build/`: `profiler` (GUI), `profiler-helper` (root or elevated capture helper),
+`prof-dump`, `prof_tests`, and the throwaway spikes from `tools/spike/` (`kperf_spike` on macOS,
+`etw_spike` on Windows; `spike_target` on both).
 
 ## Layout
 
@@ -22,10 +31,10 @@ and on macOS `kperf_spike` and `spike_target` (throwaway spike, `tools/spike/`).
 - `src/symbols/` symbolication
 - `src/ui/` the GUI (entry point `main.c`) and its views, on CUI
 - `tests/` `prof_tests`, run by ctest
-- `tools/spike/` the throwaway kperf spike
+- `tools/spike/` the throwaway kperf and ETW spikes and probes
 - `modules/CUI/` UI library submodule
 
-## Rules (plan section 2)
+## Rules
 
 - C99, no C++. Match the style of the surrounding code.
 - Session data (samples, frames, events, aggregates) lives in reserve/commit arenas, never in
@@ -34,4 +43,6 @@ and on macOS `kperf_spike` and `spike_target` (throwaway spike, `tools/spike/`).
   kperf, kdebug, ETW or perf types.
 - Never edit `modules/CUI`. If CUI lacks something, report it.
 - Root is needed only by the helper; the GUI runs unprivileged. The target program is never modified.
-- If a change alters a decision in `docs/SPEC.md`, update the spec in the same change.
+- If a change alters behaviour described in a header comment or a `docs/research/` report, update that
+  text in the same change. Comments and reports name files and functions, never task ids or plan
+  sections.

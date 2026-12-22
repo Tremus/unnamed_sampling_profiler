@@ -1,4 +1,4 @@
-/* Functions view (plan 3.3, 4.7, 4.9): every function of the current query as
+/* Functions view: every function of the current query as
  * a flat list, heaviest self time first; a row opens to its callers.
  *
  * Opening walks the aggregate's own structure, one level per step: a function

@@ -1,7 +1,7 @@
-# R4: recovering a frameless leaf's caller
+# Recovering a frameless leaf's caller
 
 Probe: `tools/spike/r4_leaf/leaf_rule.py` (Python 3, no root; `python3 -I tools/spike/r4_leaf/leaf_rule.py build/trace_10k.kdraw`).
-It parses the raw trace, maps the running shared cache (this boot, slide 0x1bbf4000, same as R3) and `build/spike_target`,
+It parses the raw trace, maps the running shared cache (this boot, slide 0x1bbf4000, same as `shared-cache.md`) and `build/spike_target`,
 and applies the rule below. Machine: macOS 27, arm64e. x86_64 is from xnu source only: not verified.
 
 ## 1. The answer
@@ -9,7 +9,7 @@ and applies the rule below. Machine: macOS 27, arm64e. x86_64 is from xnu source
 - The stored stack is `[pc, fp-chain return addresses...]` plus a separate `lr`. The caller of the leaf is missing exactly when
   the frame pointer does not yet (or no longer) point at the sampled function's own frame record. Then the walk's frame 1 is the
   caller's caller and the caller is only in `lr`. Compact unwind alone cannot decide this: it describes the steady state, not
-  the prologue or epilogue, and in libsystem_m 105 entries have encoding 0 (including the hot `sin`) and 122 of 343 functions have no entry of their own (correction, T3e review: they share a neighbour's entry, which the linker merged because the encodings are equal; in libsystem_m 84 sit under a FRAMELESS entry and 38 under a FRAME entry, none under encoding 0).
+  the prologue or epilogue, and in libsystem_m 105 entries have encoding 0 (including the hot `sin`) and 122 of 343 functions have no entry of their own (correction after review: they share a neighbour's entry, which the linker merged because the encodings are equal; in libsystem_m 84 sit under a FRAMELESS entry and 38 under a FRAME entry, none under encoding 0).
 - Rule (arm64): splice `lr` between the pc and frame 1 iff (a) the function at pc has no frame record at pc, (b) `lr != frame 1`,
   (c) `lr` is not inside the pc's own function (stale after a returned call; never a caller unless recursion, whose prologue
   samples are accepted as lost). (a) is: compact mode FRAMELESS; or a decode of the function's first 16 instructions (start from
@@ -18,7 +18,7 @@ and applies the rule below. Machine: macOS 27, arm64e. x86_64 is from xnu source
   an fp frame and the setup is just late, e.g. after a shrink-wrapped early exit); mode none/absent or DWARF with no setup in the
   window means "frameless" and splices (the 9 + 58 `nosetup` samples, all hand-written asm). The own-function test changed no sample here.
 - Applied to the saved traces the rule splices 414 of 2362 on-CPU samples (1k trace) and 3979 of 23493 (10k trace). The spike's own
-  measure ("link register points somewhere else") is 416 (17.6%) and 3992 (17.0%): the plan's 17%. The difference is 2 and 13
+  measure ("link register points somewhere else") is 416 (17.6%) and 3992 (17.0%): the 17% the spike reported. The difference is 2 and 13
   samples, in unmapped startup code (dyld in an anonymous region) that the probe cannot read (its `nomod` is 2 and 14; one of the 14 has lr == frame 1). After the splice none is left.
 - Splice at aggregation (`fold`), not at ingest: the decision needs module bytes and unwind data (blocking), depends only on
   (module, pc offset), and the session already keeps `lr` per sample. Late-read modules are corrected by the existing
@@ -45,8 +45,8 @@ pairs) and kind 3 compressed (u32: bits 0-23 offset from page's first function, 
 encodings). Offsets are from the image's `__TEXT` base. arm64 `encoding & 0x0F000000`: 0 none, 0x02000000 FRAMELESS
 (stack size in bits 12-23, x16 bytes; the caller is `lr`), 0x03000000 DWARF (bits 0-23 offset into `__eh_frame`), 0x04000000
 FRAME (x29 chain; register pairs in low bits). **A function with no entry of its own is covered by the previous entry's range, and that encoding applies to it**:
-the linker merges adjacent functions with equal encodings into one entry (correction, T3e review; this report first said a function
-start above the entry's address means "no info", which is wrong). The probe used the wrong reading; T3e uses the covering encoding.
+the linker merges adjacent functions with equal encodings into one entry (correction after review; this report first said a function
+start above the entry's address means "no info", which is wrong). The probe used the wrong reading; `unwind.c` uses the covering encoding.
 Entry counts per mode (cache images): libsystem_kernel frame 453 / none 546 / frameless 123; libsystem_m 68 / 105 / 48;
 libsystem_c 954 / 19 / 284; libdyld none 885 of 895; Foundation frame 19443, frameless 7789, dwarf 2740, none 246.
 
@@ -56,14 +56,14 @@ first instructions of a no-info function (the hand-written `sin`, prologue `paci
 the prologue decode is needed for the rest. Wait samples (action 2) need it too; the probe now runs them separately. 1k: of 669 with 2+ frames, 667 are spliced, 1 is in unreadable code and 1
 (`lr` in the leaf's own function, frame mode) is correctly left alone; 10k: 659 of 660 (1 unreadable). The spike's measure gives 668 and 660 for them.
 All but 2 per trace go through the `prologue` branch: the syscall stub's (`__psynch_cvwait+8`, `__semwait_signal+8`) `stp; mov x29` sits on the
-error path after the `svc`, so the pc is address-wise before it. That is correct by accident of layout, not by design. The plan's 17% is on-CPU only.
+error path after the `svc`, so the pc is address-wise before it. That is correct by accident of layout, not by design. The 17% is on-CPU only.
 
 **arm64 decode used** (masks on the 32-bit word): `add x29,sp,#imm` `(i&0xFFC003FF)==0x910003FD`; `stp x29,x30,[sp..]`
 `(i&0xFE407FFF)==0xA8007BFD`; `ldp x29,x30,[sp..]` `(i&0xFE407FFF)==0xA8407BFD`; epilogue-class between ldp and pc: `add sp,sp,#`,
 `ldp ...[sp]`, `autibsp`. `ret`/`retab` need no decode. Frame state at pc: setup is executed iff its address < pc. After the
 `ldp x29,x30` executes, fp is the caller's again and `lr` is the caller (both, so splice).
 
-**The no-duplicate trap (R3's case), confirmed.** `sin` (libsystem_m+0x970) sets its frame (`stp; mov x29`), then reaches the
+**The no-duplicate trap (the case found in `shared-cache.md`), confirmed.** `sin` (libsystem_m+0x970) sets its frame (`stp; mov x29`), then reaches the
 kernels at +0xfe4 and +0x10fc by `b`. Those have compact encoding 0 and no setup instruction at their start, so the rule says
 "splice", yet they run in `sin`'s frame: `lr == frame 1 (burn_sin+104)`. 557 of 2362 (1k) and 5812 (10k) samples. Without
 the `lr != frame 1` test every one gains a duplicate `burn_sin`. With it none does. This test is part of the rule, not a guard.
@@ -95,16 +95,16 @@ pc's function, a stub, or another image (an island). Result: 1k: rule 414, truth
 truth check too strict), 0 missed. The 1 miss is `lr` stale inside the same function (truth check too loose). Reading the
 cache from the files gives the same function starts and unwind entries as `dyld_info` for libsystem_m (221 entries,
 `sin` at 0x970 encoding 0, kernels 0xfe4/0x10fc encoding 0; matches `dyld_info -section __TEXT __unwind_info` bytes).
-Not verified: the epilogue branch (an executed `ldp x29,x30` before the pc): `why_epilogue` is 0 in every run, so the T3e synthetic test is its only check; DWARF mode, x86_64, Rosetta, the exe's own `__unwind_info` for FRAME-mode prologue samples beyond the 4 seen,
+Not verified: the epilogue branch (an executed `ldp x29,x30` before the pc): `why_epilogue` is 0 in every run, so the synthetic test in `tests/test_unwind.c` is its only check; DWARF mode, x86_64, Rosetta, the exe's own `__unwind_info` for FRAME-mode prologue samples beyond the 4 seen,
 other macOS versions (cache slide hardcoded, same boot as the traces), and a rule that splices when the `bl` guard fails.
 Limit: recompiling `spike_target` changes the probe's exe analysis (the trace's binary is `build/spike_target` of Dec 19).
 
-## 4. Recommended implementation (T3e)
+## 4. Recommended implementation
 
 1. `src/symbols/unwind.c/.h` (about 150 lines): `bool unwind_leaf_needs_caller(const UnwindModule*, uint64_t offset, int *state)`. Inputs
    the module's mapped `__unwind_info` (binary search the index, then the page; no table building), its function starts
-   (already read by T3a/T3d), and a byte reader for the text. Returns YES, NO, or UNKNOWN (module not read yet).
-2. Resolver (T3f) exposes it through `symbols.h` as a non-blocking per-(module, pc offset) answer, cached in a small hash; a
+   (already read by the Mach-O and shared-cache readers), and a byte reader for the text. Returns YES, NO, or UNKNOWN (module not read yet).
+2. The resolver exposes it through `symbols.h` as a non-blocking per-(module, pc offset) answer, cached in a small hash; a
    result that was UNKNOWN advances the symbol generation when the module is read, like names do.
 3. `agg_resolver`/`fold`: for each on-CPU and wait sample with `lr != 0`, `lr != frame 1 address`, and YES: fold the stack as
    `[pc, lr (RETURN bit), node.parent chain...]`. `lr` is looked up with `SYM_LOOKUP_RETURN_ADDRESS`. Samples with UNKNOWN fold unspliced
@@ -115,9 +115,27 @@ Limit: recompiling `spike_target` changes the probe's exe analysis (the trace's 
    have `lr != 0` and 3 wait samples per trace have `lr == 0`: the latter get nothing; the former were not checked one by one). A module with no
    `LC_FUNCTION_STARTS`, or a pc before its first function start, answers NO (never a guess from the unwind index alone). A module
    with no `__unwind_info` still uses the function starts and the decode. Never splice `lr == 0`.
-6. Expected size: unwind reader and decode about 250 lines with tests, fold change about 60. Update SPEC 4.7 ("decided later") and 5.4.1 with the rule.
+6. Expected size: unwind reader and decode about 250 lines with tests, fold change about 60.
 
 ## Notes for the record
 
 - The probe hardcodes this boot's cache slide (0x1bbf4000) and reads `build/spike_target` as built on Dec 19 (the traced binary); a rebuild or a reboot invalidates it.
 - The backend already strips pointer-auth bits from `lr` (decode.c, around line 319), so the fold compares stripped values; the session keeps `lr` on both on-CPU and wait samples.
+
+## Outcome
+
+Built for arm64 (`src/symbols/unwind.c`, `SymbolsOps.leaf_state`; splice at aggregation in `agg_splice`,
+`src/session/leaf_splice.c`). Differences from section 4:
+- The leaf state comes from a per-image table built when the resolver reads the image, not a per-pc hash.
+- Import stubs always splice, like FRAMELESS.
+- DWARF mode is implemented: the FDE's CFA program decides (x30 not saved: splice; saved with an x29-based CFA: no;
+  saved with an sp-based CFA: no, the caller is not recoverable).
+- The epilogue window: after an `ldp x29, x30` followed only by epilogue code (`add sp`, loads from sp in any
+  addressing form, `autiasp`/`autibsp`), 8 instructions at most.
+- While a module is pending the answer is no, and results regroup when the symbol generation advances.
+- Not built: the optional `bl`-before-`lr` check, and the x86_64 condition that the bytes before the word are a call.
+  The x86_64 rule, the epilogue branch and the DWARF branch are tested on synthetic images only.
+
+Measured on the recorded traces after the change (missing callers): 1 kHz 331 (16.31%) to 1 (0.05%); 10 kHz 4037
+(17.15%) to 9 (0.04%); no duplicate frame. What remains is code dyld runs from an anonymous region before it maps
+itself, which has no module.

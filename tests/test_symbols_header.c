@@ -1,6 +1,6 @@
 /* symbols.h must compile on its own: this file includes it and nothing
  * platform-specific (only the C library), and fills in a fake SymbolsOps the
- * way T2f's tests will. */
+ * way the session's tests do. */
 #include <stdio.h>
 #include <string.h>
 
@@ -143,10 +143,13 @@ int test_symbols_header(void)
     Symbols fake = { &fake_ops };
     Symbols *s = &fake;
 
-    SymModuleDesc d = { "/bin/fake", 9, SYM_DESC_UUID_KNOWN, { 1, 2, 3 }, 0x4000, 0, 0 };
+    SymModuleDesc d = { "/bin/fake", 9, 0, { 1, 2, 3 }, MODULE_ID_MACHO_UUID, 16, 0x4000, 0, 0 };
     SymModule m = s->ops->add_module(s, &d);
     CHECK(m == 1);
-    SymModuleDesc dc = { "", 0, SYM_DESC_UUID_KNOWN | SYM_DESC_SHARED_CACHE, { 9 }, 0, 0, 0 };
+    SymModuleDesc dc = { "", 0, SYM_DESC_SHARED_CACHE, { 9 }, MODULE_ID_MACHO_UUID, 16, 0, 0, 0 };
+    SymModuleDesc dpe = { "C:\\a.dll", 8, 0, { 0x10, 0x20, 0x30, 0x40, 0, 0x70, 0x01, 0 }, MODULE_ID_PE, 8, 0x17000, 0, 0 };
+    CHECK(sizeof d.id == MODULE_ID_MAX && dpe.id_kind == MODULE_ID_PE && dpe.id_len == 8 && dpe.size == 0x17000);
+    CHECK((SYM_DESC_SHARED_CACHE & 0x0001u) == 0); /* 0x0001 was SYM_DESC_UUID_KNOWN */
     SymModule cache = s->ops->add_module(s, &dc);
     CHECK(cache == 2);
 
@@ -217,6 +220,8 @@ int test_symbols_header(void)
     CHECK(s->ops->module_count(s) == 4 && s->ops->module_info(s, 3, &info));
     CHECK(info.container == cache && (info.flags & SYM_MODULE_SYSTEM));
     CHECK(info.source == SYM_SOURCE_SHARED_CACHE && !s->ops->module_info(s, 5, &info));
+    CHECK(info.id_kind == MODULE_ID_NONE && info.id_len == 0 && !(info.flags & SYM_MODULE_ID_KNOWN));
+    CHECK(sizeof info.id == MODULE_ID_MAX);
     CHECK(s->ops->generation(s) == 7);
     CHECK(s->ops->add_search_path(s, "/tmp") == 0 && s->ops->remove_search_path(s, "/tmp") == 0);
     s->ops->trim(s, &m, 1);

@@ -1,4 +1,4 @@
-/* profiler-helper --selfcheck on macOS (T1d): the setup and teardown of
+/* profiler-helper --selfcheck on macOS: the setup and teardown of
  * kd_session.c against the real kernel, printing each step, with the helper
  * itself as the sampled process; then one short capture through the Backend
  * interface. Needs root. Runs about two seconds. */
@@ -155,7 +155,7 @@ static int check_session(const KdSys *sys)
     print_counts("read", &c);
     say(c.timer_stacks >= 100, "timer stacks for own pid: %llu (expect about 500)", (unsigned long long)c.timer_stacks);
     say(c.sched > 0, "scheduler events present");
-    say(c.intr > 0, "interrupt brackets present (R2)");
+    say(c.intr > 0, "interrupt brackets present");
     say(c.lost == 0, "no lost-event records");
 
     printf("\npause (kperf_sample_set(0), kdebug keeps logging, 300 ms):\n");

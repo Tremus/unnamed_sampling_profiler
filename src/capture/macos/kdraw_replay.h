@@ -6,8 +6,8 @@
 #include "capture/events.h"
 
 /* Replay of a raw trace written by `kperf_spike -o` (file format in
- * tools/spike/kperf_spike.c) through the decoder, as plan 4.6 events. For
- * tests that need a recorded capture without root (T3e's leaf splice check).
+ * tools/spike/kperf_spike.c) through the decoder, as stream events. For
+ * tests that need a recorded capture without root (the leaf splice check).
  * No kdebug type appears here, so code outside src/capture/macos/ may use it.
  *
  * Order of what fn receives: EVENT_CAPTURE_STARTED (time = the first

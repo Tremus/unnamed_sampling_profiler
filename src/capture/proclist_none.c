@@ -1,4 +1,4 @@
-/* Platforms with no process lister yet (plan 6): the picker shows an empty list. */
+/* Platforms with no process lister yet: the picker shows an empty list. */
 #include "capture/proclist.h"
 
 uint32_t proclist_read(ProcEntry *out, uint32_t cap)

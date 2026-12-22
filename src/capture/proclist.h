@@ -3,11 +3,11 @@
 
 #include <stdint.h>
 
-/* The processes the attach picker offers (plan 3.1, Attach). The list comes
+/* The processes the attach picker offers . The list comes
  * from the platform's backend directory (src/capture/<os>/proclist_<os>.c),
  * so nothing above the backend sees an OS type. Unprivileged: names and ids
  * of the invoking user's own processes only, which are the only ones the
- * helper will attach to (plan 4.6, "Belongs"). */
+ * helper will attach to (backend "belongs"). */
 
 #define PROCLIST_NAME_MAX 64u
 

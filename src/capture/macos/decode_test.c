@@ -1,5 +1,5 @@
-/* Tests of the kd_buf decoder (T1e): hand-built kd_buf sequences, and the two
- * raw recordings from T1c (build/trace_1k.kdraw, build/trace_10k.kdraw)
+/* Tests of the kd_buf decoder: hand-built kd_buf sequences, and the two
+ * raw recordings (build/trace_1k.kdraw, build/trace_10k.kdraw)
  * decoded and compared with the spike's report saved beside each. Kept in
  * src/capture/macos/ because it builds kd_bufs. */
 #include <stdbool.h>
@@ -27,17 +27,17 @@ typedef struct {
     uint16_t type[MAX_REC];
     uint64_t time[MAX_REC];
     uint64_t a[MAX_REC], b[MAX_REC]; /* per type: see on_rec */
-    uint64_t c[MAX_REC];             /* sample pid, waker pid (T1f) */
-    char     str[MAX_REC][24];       /* path or name, NUL-terminated (T1f) */
+    uint64_t c[MAX_REC];             /* sample pid, waker pid */
+    char     str[MAX_REC][24];       /* path or name, NUL-terminated */
     uint32_t flags[MAX_REC];
     uint64_t frames[MAX_REC][4];
     uint32_t frame_count[MAX_REC];
     uint64_t last;
     bool     order_ok, size_ok;
-    bool     lifecycle; /* keep lifecycle, module and message records (T1f) */
+    bool     lifecycle; /* keep lifecycle, module and message records */
 } Seen;
 
-/* T1f: lifecycle records. a, b, flags and str per type:
+/* Lifecycle records. a, b, flags and str per type:
  * THREAD_CREATED/EXITED tid, pid; THREAD_NAMED tid, pid, name;
  * PROCESS_CREATED pid, parent; PROCESS_EXEC pid, -, path; PROCESS_EXITED
  * pid, status, flags; MESSAGE pid, -, code. */
@@ -81,8 +81,8 @@ static void on_rec(void *ctx, const RecordHeader *h)
     if (t < s->last) s->order_ok = false;
     s->last = t;
     if (h->size % 8 || h->size < 16 || h->reserved) s->size_ok = false;
-    /* the T1e tests count only samples, switches, wake-ups, losses and
-     * control records; the T1f tests set `lifecycle` to see the rest */
+    /* the basic tests count only samples, switches, wake-ups, losses and
+     * control records; the lifecycle tests set `lifecycle` to see the rest */
     bool life = h->type >= EVENT_PROCESS_CREATED && h->type <= EVENT_MODULE_UNLOADED;
     if ((life || h->type == EVENT_MESSAGE) && !s->lifecycle) return;
     if (s->n >= MAX_REC) return;
@@ -276,7 +276,7 @@ static void test_stacks(void)
     ev(206, KD_EV_CS_UHDR, 1, T1, 0x45, 2, 0, 0);
     ev(207, KD_EV_CS_UDATA, 1, T1, 0x100004000ull, 0x100005000ull, 0, 0);
     ev(208, KD_EV_GEN_EVENT | DBG_FUNC_END, 1, T1, 9, 0, 0, 0);
-    ev(250, KD_EV_SCHED, 1, T1, 0, OTHER, 0, 0); /* T1 switched out: its next wait is real (R5) */
+    ev(250, KD_EV_SCHED, 1, T1, 0, OTHER, 0, 0); /* T1 switched out: its next wait is real */
     /* second wait: known. Its place is the wait record: a switch logged
      * between it and the stack comes after the sample. */
     ev(300, KD_EV_LZ_WAITSAMPLE, 1, T1, 120, 3, 5, 0);
@@ -370,7 +370,7 @@ static void test_stacks(void)
     decode_destroy(d);
 }
 
-/* R5: a second wait record with no switch-out since the previous one (a thread
+/* A second wait record with no switch-out since the previous one (a thread
  * re-selected onto itself) is dropped, whatever its wait value; a pair with a
  * real switch-out between is kept; a self SCHED does not count as a switch-out. */
 static void test_lz_duplicate(void)
@@ -402,7 +402,7 @@ static void test_wait_after_switch(void)
     ev(101, KD_EV_GEN_EVENT | DBG_FUNC_START, 1, T1, 9, KD_ACTION_WAIT, 0, 0);
     ev(102, KD_EV_CS_UHDR, 1, T1, 0x45, 2, 0, 0);
     ev(103, KD_EV_CS_UDATA, 1, T1, 0x100001000ull, 0, 0, 0);
-    ev(1500, KD_EV_SCHED, 1, T1, 0, OTHER, 0, 0);    /* real wait between (R5) */
+    ev(1500, KD_EV_SCHED, 1, T1, 0, OTHER, 0, 0);    /* real wait between */
     ev(1900, KD_EV_SCHED, 1, OTHER, 0, T1, 0, 0);
     ev(2000, KD_EV_LZ_WAITSAMPLE, 1, T1, 1000, 0, 5, 0);
     ev(2010, KD_EV_SCHED, 1, T1, 0x1, OTHER, 0, 0);  /* preempted */
@@ -503,7 +503,7 @@ static void test_ring(void)
     decode_destroy(d);
 }
 
-/* ------------------------------------------- target filter, lifecycle (T1f) */
+/* ------------------------------------------- target filter, lifecycle */
 
 #define CHILD 600u   /* the target's child */
 #define C1    6001u  /* its first thread (forked) */
@@ -641,7 +641,7 @@ static void test_child_fork_exec(void)
     proc_exit(121, C2, CHILD, 3u << 8);               /* 12: PROCESS_EXITED, exit(3) */
     ev(125, KD_EV_THREAD_TERM, 1, OTHER, C2, 0, 0, 0);/* 13: THREAD_EXITED C2, after its switch */
     feed(d);
-    decode_flush(d, &g_sink); /* the exec holds later records for dyld's first image (T1h) */
+    decode_flush(d, &g_sink); /* the exec holds later records for dyld's first image */
     static const uint16_t want[14] = {
         EVENT_THREAD_CREATED, EVENT_PROCESS_CREATED, EVENT_THREAD_CREATED, EVENT_SAMPLE, EVENT_WAKEUP,
         EVENT_THREAD_EXITED, EVENT_PROCESS_EXEC, EVENT_CONTEXT_SWITCH, EVENT_THREAD_CREATED, EVENT_THREAD_NAMED,
@@ -1032,7 +1032,7 @@ static void test_filter(void)
     decode_destroy(d);
 }
 
-/* T5c: after a kernel lost-events record a launch goes on for every thread
+/* After a kernel lost-events record a launch goes on for every thread
  * already known, but a thread whose NEWTHREAD was in the gap is never given a
  * pid (no kperf-stack guess in a launch), so none of its samples is sent. The
  * selftest's first forced-loss run (stalled from the launch on) lost the
@@ -1057,7 +1057,7 @@ static void test_after_lost(void)
     decode_destroy(d);
 }
 
-/* T5e: the selftest's forced-loss workload ("flood": two threads hand a turn
+/* The selftest's forced-loss workload ("flood": two threads hand a turn
  * back and forth through condition variables) with lost-events records at
  * every place in a hand-off, half of them with the record at that place lost
  * in the gap. Each hand-off is one switch (the waker blocks straight into the
@@ -1194,7 +1194,7 @@ typedef struct {
 typedef struct {
     TidCount t[TIDS];
     uint64_t on_cpu, waits, switches, wakeups, lost, other;
-    uint64_t records, created, exited, execs, idle_switches; /* T1f */
+    uint64_t records, created, exited, execs, idle_switches;
     uint64_t longest_wait, last;
     bool     order_ok, size_ok, pid_ok;
     uint32_t pid;
@@ -1269,7 +1269,7 @@ static void count_rec(void *ctx, const RecordHeader *h)
     }
 }
 
-/* A T1c recording: its kd_bufs (malloc'd, the test's own scratch) and the
+/* A recorded trace: its kd_bufs (malloc'd, the test's own scratch) and the
  * header fields; NULL when absent. */
 static KdBuf *load_kdraw(const char *path, uint32_t hf[10], size_t *n)
 {
@@ -1325,9 +1325,9 @@ static Decoder *decode_kdraw(const KdBuf *evs, size_t n, const uint32_t hf[10], 
     return d;
 }
 
-/* T5e: the recording again with kernel gaps cut into it: from 20% on, every
+/* The recording again with kernel gaps cut into it: from 20% on, every
  * 3000 kd_bufs the next 500 are dropped and a lost-events record takes their
- * place (alternately one CPU's gap and a wrap), 3 to 4 times the T5c forced-loss
+ * place (alternately one CPU's gap and a wrap), 3 to 4 times the selftest's forced-loss
  * run's rate of lost records. Stale per-thread state across a gap (a wait
  * record before it, its stack after; a switch-out lost, the wait kept) must
  * never make more of anything than the whole recording gives: the decoder
@@ -1375,7 +1375,7 @@ static void test_trace_lost(const char *name, const KdBuf *evs, size_t n, const 
         CHECK(x->on_cpu <= clean->on_cpu + gaps);
         CHECK(x->waits * 2 >= clean->waits && x->on_cpu * 2 >= clean->on_cpu); /* still decoding */
         CHECK(x->order_ok && x->size_ok && x->pid_ok);
-        printf("decode %s with %zu cut gaps (T5e): on-cpu %llu (whole %llu), waits %llu (whole %llu, wait records "
+        printf("decode %s with %zu cut gaps: on-cpu %llu (whole %llu), waits %llu (whole %llu, wait records "
                "kept %llu), switches %llu (whole %llu, MACH_SCHED kept %llu), wake-ups %llu (whole %llu)\n",
                name, gaps, (unsigned long long)x->on_cpu, (unsigned long long)clean->on_cpu,
                (unsigned long long)x->waits, (unsigned long long)clean->waits, (unsigned long long)lz_kept,
@@ -1387,7 +1387,7 @@ static void test_trace_lost(const char *name, const KdBuf *evs, size_t n, const 
     free(x);
 }
 
-/* R5: `dup_stacks` is how many of the spike's wait stacks belong to duplicate
+/* `dup_stacks` is how many of the spike's wait stacks belong to duplicate
  * wait records (the spike counted them), `dup_records` how many duplicates the
  * decoder must drop (one of the 10 kHz ones has no stack). */
 static void test_trace(const char *name, uint64_t dup_stacks, uint64_t dup_records)
@@ -1400,7 +1400,7 @@ static void test_trace(const char *name, uint64_t dup_stacks, uint64_t dup_recor
     size_t n = 0;
     KdBuf *evs = read_report(rpath, &rep) ? load_kdraw(path, hf, &n) : NULL;
     if (!evs) {
-        printf("decode test: %s or its report is absent: skipped (record it with T1c's command)\n", path);
+        printf("decode test: %s or its report is absent: skipped (record it with tools/spike/kperf_spike)\n", path);
         return;
     }
     Totals *x = calloc(1, sizeof *x);
@@ -1422,7 +1422,7 @@ static void test_trace(const char *name, uint64_t dup_stacks, uint64_t dup_recor
     CHECK(st.lz_spurious == dup_records);
     CHECK(x->order_ok && x->size_ok && x->pid_ok);
     CHECK(x->longest_wait <= span_ns);
-    /* T1f: the target filter forwards under 5% of the input; the lifecycle
+    /* The target filter forwards under 5% of the input; the lifecycle
      * of a launch: the held child's thread (seeded), ended at the exec, the
      * exec'd main thread and spike_target's two threads */
     /* at 10 kHz the target's own samples alone are 6.1% of the recording, and
@@ -1431,7 +1431,7 @@ static void test_trace(const char *name, uint64_t dup_stacks, uint64_t dup_recor
     if (rep.on_cpu < 5000) CHECK(x->records * 20 < n);
     CHECK(x->created == 4 && x->exited == 1 && x->execs == 1 && st.threads_created == 4);
     CHECK(x->idle_switches > 0 && st.setid_excluded == 0 && decode_ended(d) == 0);
-    printf("decode %s (T1f): forwarded %llu of %zu (%.2f%%), threads created %llu, exited %llu, execs %llu, "
+    printf("decode %s: forwarded %llu of %zu (%.2f%%), threads created %llu, exited %llu, execs %llu, "
            "switches with the idle thread %llu, stacks of other threads %llu\n",
            name, (unsigned long long)x->records, n, 100.0 * (double)x->records / (double)n,
            (unsigned long long)x->created, (unsigned long long)x->exited, (unsigned long long)x->execs,

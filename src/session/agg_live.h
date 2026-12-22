@@ -3,7 +3,7 @@
 
 #include "session/session.h"
 
-/* Live results (plan 4.4, 4.7 "Results", T2g): one AggLive keeps one result of
+/* Live results: one AggLive keeps one result of
  * one kind up to date for one Session. The UI thread owns it; each AggLive has
  * its own worker thread for rebuilds.
  *
@@ -16,7 +16,7 @@
  *     its serial is the current one it replaces the current result (the old
  *     one is released), otherwise it is released unused. Then the current
  *     result is folded from where it stopped up to the frame's snapshot.
- *   - Symbol generation (plan 4.8): a result is rebuilt with the same query
+ *   - Symbol generation: a result is rebuilt with the same query
  *     when the generation has advanced past the point where its grouping
  *     depended on symbols: a provisional key (pending module, pending stub,
  *     pending cache region), a key with no function (SYM_NO_FUNC, which a
@@ -43,7 +43,7 @@
  * that adapter keeps a private cache). The UI passes its own to
  * agg_live_frame; one per UI thread may serve every AggLive.
  *
- * Clear (plan 4.7, steps 1 and 4): agg_live_drop cancels, waits for the worker
+ * Clear (the app's clear_step, steps 1 and 4): agg_live_drop cancels, waits for the worker
  * to be idle and releases every result, so nothing reads the session; after
  * the epoch has advanced, agg_live_rebuild posts the last query again. A
  * frame whose snapshot epoch differs from the current result's drops it and

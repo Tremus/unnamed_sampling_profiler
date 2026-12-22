@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Reading a source file named by debug information (plan 4.9, Source view).
+/* Reading a source file named by debug information (for the Source view).
  * The path comes from a binary the user does not control, so it is untrusted:
  * the file is only read, never written; only regular files with a source-like
  * extension are opened; no component of the path may be a symbolic link (the

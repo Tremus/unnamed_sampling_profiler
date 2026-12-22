@@ -1,4 +1,4 @@
-/* Filter bar (plan 3.4, 4.9). The query in the ViewState is the only copy of
+/* Filter bar. The query in the ViewState is the only copy of
  * every filter; the controls read it each frame and write it through the
  * view_set_* functions, which bump the generations only on a real change. The
  * timeline reads only the thread and process lists, so only those two pickers

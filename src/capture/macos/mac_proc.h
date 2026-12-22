@@ -7,7 +7,7 @@
 
 #include "capture/backend.h"
 
-/* The process side of the macOS backend (T1g, plan 3.1, 4.6, 5.4.4): launching
+/* The process side of the macOS backend: launching
  * the target held and as the user, ownership checks, exit watching and the
  * thread list at attach. An ops table so tests can replace single calls; the
  * real one is mac_proc_real() (mac_proc.c), which needs no root for anything a
@@ -17,7 +17,8 @@
  * every signal to its default (the helper's restore guard and its SIGPIPE
  * SIG_IGN must not reach the target), closes every inherited descriptor above
  * 2 except its two pipes at once (a held child holds nothing of the helper:
- * socket, listener, flock), drops to spec->uid, spec->gid and the user's groups (as root:
+ * socket, listener, flock), drops to spec->user's uid and gid (os_user_uid,
+ * os_user_gid, read before the fork) and the user's groups (as root:
  * setgroups, setgid, setuid, then checks that the real and effective ids are
  * the user's and that setuid(0) fails; not as root: the ids must already be
  * spec's), changes to spec->cwd as the user, reports "ready" and waits on its

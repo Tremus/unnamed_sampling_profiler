@@ -1,11 +1,11 @@
-/* The leaf-caller splice (src/session/leaf_splice.c, plan 5.4.1, T3e).
+/* The leaf-caller splice (src/session/leaf_splice.c, docs/research/leaf-unwind.md).
  *
  * 1. A hand-built session and a table resolver: which samples are spliced
  *    (frameless leaf, lr == frame 1 as at libsystem_m's sin/cos kernels, a
  *    framed leaf, lr inside the leaf's own function, lr 0, a one-frame stack,
  *    lr in no module), the call tree the profile fold builds from them, the
  *    module filter seeing lr's module, and wait samples.
- * 2. The recorded traces build/trace_1k.kdraw and trace_10k.kdraw (T1c),
+ * 2. The recorded traces build/trace_1k.kdraw and trace_10k.kdraw,
  *    replayed through the decoder and ingest, with the real resolver over
  *    build/spike_target and the running shared cache: the share of on-CPU
  *    samples whose leaf caller is missing, by the spike's own measure ("link
@@ -16,8 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
+#include "base/os_file.h"
+#include "base/os_thread.h"
 #include "session/agg_resolver.h"
 #include "session/ingest.h"
 
@@ -318,9 +319,11 @@ static void ingest_module(Feed *f, uint64_t t, uint64_t base, uint64_t size, con
     u.m.time_ns = t;
     u.m.base = base;
     u.m.size = size;
-    memcpy(u.m.uuid, uuid, 16);
+    memcpy(u.m.id, uuid, 16);
+    u.m.id_kind = MODULE_ID_MACHO_UUID;
+    u.m.id_len = 16;
     u.m.pid = f->pid;
-    u.m.flags = MODULE_UUID_KNOWN | MODULE_AT_START | flags;
+    u.m.flags = MODULE_AT_START | flags;
     u.m.path_len = pl;
     memcpy(u.m.path, path, pl);
     f->ok = session_ingest(f->s, &u.m.h) && f->ok;
@@ -429,6 +432,15 @@ static long report_count(const char *path, const char *prefix)
     return v;
 }
 
+/* The file opens for reading (access(path, R_OK) == 0 on POSIX). */
+static bool trace_readable(const char *path)
+{
+    OsFile f = OS_FILE_INIT;
+    if (os_file_open_read(path, 0, &f) != OS_OK) return false;
+    os_file_close(&f);
+    return true;
+}
+
 static void test_trace(const char *name)
 {
     char path[1024], rpath[1024];
@@ -436,12 +448,12 @@ static void test_trace(const char *name)
     snprintf(rpath, sizeof rpath, "%s/%s.txt", KDRAW_DIR, name);
     long spike_else = report_count(rpath, "link register points somewhere else:");
     long spike_total = report_count(rpath, "on-cpu samples:");
-    if (access(path, R_OK) != 0 || spike_else < 0 || spike_total <= 0) {
+    if (!trace_readable(path) || spike_else < 0 || spike_total <= 0) {
         printf("leaf splice %s: trace or report absent: skipped\n", name);
         return;
     }
 
-    /* the exe's base: R4's rule, the most common pc in the exe's range, page aligned */
+    /* the exe's base: leaf-unwind.md's rule, the most common pc in the exe's range, page aligned */
     PcScan sc;
     memset(&sc, 0, sizeof sc);
     CHECK(arena_init(&sc.arena, (size_t)64 << 20));
@@ -553,7 +565,7 @@ static void test_trace(const char *name)
             }
         }
         if (!m.pending && sym->ops->generation(sym) == g) break;
-        usleep(20000);
+        os_sleep_ms(20);
     }
     double before = m.total ? 100.0 * (double)m.before[2] / (double)m.total : 0;
     double after = m.total ? 100.0 * (double)m.after[2] / (double)m.total : 0;
@@ -576,7 +588,7 @@ static void test_trace(const char *name)
         CHECK(m.duplicates == 0);
         CHECK(m.kernel_case > m.total / 10);  /* the sin/cos kernels: lr == frame 1, left alone */
         CHECK(m.spliced > m.total / 10);
-        /* wait stacks: R4 found nearly all of them in a syscall stub's prologue */
+        /* wait stacks: leaf-unwind.md found nearly all of them in a syscall stub's prologue */
         CHECK(mw.after[2] * 100 < mw.total && mw.duplicates == 0 && mw.spliced * 10 > mw.total * 9);
         /* and the profile fold over the same samples */
         SessionQuery q;

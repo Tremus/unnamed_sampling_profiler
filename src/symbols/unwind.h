@@ -7,7 +7,7 @@
 
 #include "base/arena.h"
 
-/* Where a frameless leaf's caller is (plan 5.4.1, docs/research/leaf-unwind.md).
+/* Where a frameless leaf's caller is (docs/research/leaf-unwind.md).
  *
  * The kernel's stack walk gives [pc, return addresses from the frame-pointer
  * chain...] and, apart, the link register (lr on arm64, the word at rsp on
@@ -24,7 +24,7 @@
  * read) into a sorted table of runs, so a lookup is one binary search and
  * never touches a file.
  *
- * The rule, arm64 (R4; layouts from mach-o/compact_unwind_encoding.h in
+ * The rule, arm64 (leaf-unwind.md; layouts from mach-o/compact_unwind_encoding.h in
  * Apple's libunwind, DWARF CFI from the DWARF 4 standard section 6.4):
  *   - compact mode FRAMELESS (0x02000000): the whole function is LINK.
  *   - import stubs (sections of type S_SYMBOL_STUBS): LINK.
@@ -62,7 +62,7 @@
  *     CompactUnwinder_x86_64::stepWithCompactEncodingFrameless puts the return
  *     address at rsp + size - 8, so 1 is the return address alone): the whole
  *     function is LINK;
- *   - everything else NONE: the caller is lost there (R4 accepts that).
+ *   - everything else NONE: the caller is lost there (accepted).
  * The table does not test the sample's own link register: the caller must
  * still require lr != 0, lr != frame 1 (the sin/cos kernels run in sin's frame
  * with lr == frame 1) and lr outside the leaf's own function. */

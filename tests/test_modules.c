@@ -8,12 +8,12 @@
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
-/* Fake Symbols: the same path (or UUID) gives the same id. */
+/* Fake Symbols: the same path (or id) gives the same id. */
 typedef struct {
     Symbols  base;
     char     keys[16][64];
     uint32_t count;
-    uint32_t last_flags, last_epoch;
+    uint32_t last_flags, last_epoch, last_id_kind, last_id_len;
     bool     fail;
 } FakeSyms;
 
@@ -26,6 +26,8 @@ static SymModule fake_add_module(Symbols *s, const SymModuleDesc *d)
         return 0;
     f->last_flags = d->flags;
     f->last_epoch = d->epoch;
+    f->last_id_kind = d->id_kind;
+    f->last_id_len = d->id_len;
     for (uint32_t i = 0; i < f->count; i++)
         if (strcmp(f->keys[i], key) == 0)
             return i + 1u;
@@ -78,6 +80,11 @@ static uint32_t load(Session *s, uint32_t proc, const char *path, uint64_t t, ui
                      uint64_t size, uint32_t flags)
 {
     EventModule *e = ev_make(path, t, base, size, flags);
+    if (flags & MODULE_SHARED_CACHE) { /* the cache region carries its UUID */
+        e->id_kind = MODULE_ID_MACHO_UUID;
+        e->id_len = 16;
+        memset(e->id, 0xAB, 16);
+    }
     uint32_t r = session_module_loaded(s, proc, e);
     free(e);
     return r;
@@ -173,10 +180,11 @@ int test_modules(void)
     /* Shared-cache region: stored once, flagged, a repeat adds nothing. */
     uint32_t before = ver(&s, 0, UINT64_MAX - 1);
     uint32_t c = load(&s, 0, "dyld_shared_cache", 520, 0x180000000ull, 0x40000000ull,
-                      MODULE_SHARED_CACHE | MODULE_UUID_KNOWN);
+                      MODULE_SHARED_CACHE);
     CHECK(c != SESSION_NONE);
     CHECK(session_module(&s, c)->flags == SESSION_MODULE_CACHE_REGION);
-    CHECK(f.last_flags == (SYM_DESC_SHARED_CACHE | SYM_DESC_UUID_KNOWN));
+    CHECK(f.last_flags == SYM_DESC_SHARED_CACHE);
+    CHECK(f.last_id_kind == MODULE_ID_MACHO_UUID && f.last_id_len == 16);
     uint32_t count = s.modules.pending;
     CHECK(load(&s, 0, "dyld_shared_cache", 530, 0x180000000ull, 0x40000000ull, MODULE_SHARED_CACHE) == c);
     CHECK(s.modules.pending == count);

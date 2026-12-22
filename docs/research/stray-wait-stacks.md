@@ -1,8 +1,9 @@
-# R5: wait stacks on code that does not block (plan 5.4 item 3)
+# Wait stacks on code that does not block
 
 ## Answer
 
-Neither of the two guesses. The strays are real kernel records with the right action id (2), so sample-kind
+The spike showed one or two wait stacks per run landing on code that does not block. The two guesses were page
+faults and a sample-kind attribution flaw; it is neither. The strays are real kernel records with the right action id (2), so sample-kind
 attribution is correct, and they are not page faults. They are **duplicate wait samples the kernel takes when a
 thread is re-selected onto itself**: xnu's `thread_invoke(self, self)` branch calls `kperf_on_cpu`, which calls
 `kperf_lazy_wait_sample`, which reads `last_made_runnable_time - last_run_time` again. Neither field changed, so the
@@ -45,8 +46,8 @@ flagged (18 delivered a stack, one did not), wait stacks 692 -> 674. Each flagge
 records. In 10k the callback thread's waited time was inflated by 18 x 5 ms (about 5%). Do not use "equal wait value"
 as the test: 10 non-spurious pairs in 10k also have the same wait to the tick (5 ms timer quantisation).
 
-The other rare wait stacks are not strays: first waits of new threads (`thread_start`, `0x19c47cce4`, duration
-already handled, 5.4 item 2), the exec'd main thread's first wait (anonymous dyld region `0x102ab0bf0`, 272 ms), `read`
+The other rare wait stacks are not strays: first waits of new threads (`thread_start`, `0x19c47cce4`; their duration is
+meaningless, about the machine's uptime, and the decoder already discards it), the exec'd main thread's first wait (anonymous dyld region `0x102ab0bf0`, 272 ms), `read`
 (246 ms, stdin), and several short real waits (2.8-560 us) of the main thread during dyld/libsystem start-up (stacks in
 libsystem_kernel and dyld, each preceded by MAKE_RUNNABLE and a real switch-out).
 
@@ -77,3 +78,6 @@ but not shown. One per run at most; this is what remains of the "one or two per 
 2. Keep the stale-wait samples out of everything downstream (waits view, `waited ms`): nothing else to change.
 3. UI: no label needed; the waits view must not special-case compute-code waits. The residual real wait (page fault
    or lock) is a genuine wait and shows as one.
+
+Built as described: `on_lz_wait` in `decode.c`, counted in `DecodeStats.lz_spurious`, pinned by `test_lz_duplicate`
+in `decode_test.c`.

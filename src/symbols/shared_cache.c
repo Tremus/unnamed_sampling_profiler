@@ -1,15 +1,11 @@
 #include "symbols/shared_cache.h"
 
-#include <dirent.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "base/arena.h"
+#include "base/os_file.h"
 #include "symbols/macho.h"
 
 /* Layout facts: docs/research/shared-cache.md section 2. Header offsets are
@@ -120,15 +116,12 @@ const char *shared_cache_error_string(SharedCacheError e) {
 /* ----------------------------------------------------------------- files */
 
 static bool map_file(const char *path, File *f) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x70) { close(fd); return false; }
-    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED) return false;
+    const void *p = NULL;
+    uint64_t size = 0;
+    if (os_file_map(path, &p, &size) != OS_OK) return false;
+    if (size < 0x70 || size > SIZE_MAX) { os_file_unmap(p, size); return false; }
     f->data = p;
-    f->size = (size_t)st.st_size;
+    f->size = (size_t)size;
     return true;
 }
 
@@ -156,28 +149,29 @@ bool shared_cache_find(const char *const *dirs, const uint8_t uuid[16], char *pa
     if (!dirs) dirs = shared_cache_default_dirs();
     static const char prefix[] = "dyld_shared_cache_";
     for (; *dirs; dirs++) {
-        DIR *d = opendir(*dirs);
-        if (!d) continue;
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strncmp(e->d_name, prefix, sizeof prefix - 1) != 0) continue;
-            if (strchr(e->d_name + sizeof prefix - 1, '.') != NULL) continue; /* subcache, .map, .atlas */
+        OsDir *d = NULL;
+        if (os_dir_open(*dirs, &d) != OS_OK) continue;
+        const char *name;
+        while ((name = os_dir_next(d, NULL)) != NULL) {
+            if (strncmp(name, prefix, sizeof prefix - 1) != 0) continue;
+            if (strchr(name + sizeof prefix - 1, '.') != NULL) continue; /* subcache, .map, .atlas */
             char full[1024];
-            int n = snprintf(full, sizeof full, "%s/%s", *dirs, e->d_name);
+            int n = snprintf(full, sizeof full, "%s/%s", *dirs, name);
             if (n <= 0 || (size_t)n >= sizeof full || (size_t)n >= cap) continue;
-            int fd = open(full, O_RDONLY);
-            if (fd < 0) continue;
+            OsFile fd = OS_FILE_INIT;
+            if (os_file_open_read(full, 0, &fd) != OS_OK) continue;
             uint8_t h[0x70];
-            ssize_t got = pread(fd, h, sizeof h, 0);
-            close(fd);
-            if (got != (ssize_t)sizeof h || memcmp(h, "dyld_v1", 7) != 0) continue;
+            size_t got = 0;
+            OsError re = os_file_read_at(fd, h, sizeof h, 0, &got);
+            os_file_close(&fd);
+            if (re != OS_OK || got != sizeof h || memcmp(h, "dyld_v1", 7) != 0) continue;
             if (rd32(h + H_MAPPING_OFF) < H_UUID + 16) continue;
             if (memcmp(h + H_UUID, uuid, 16) != 0) continue;
             memcpy(path, full, (size_t)n + 1);
-            closedir(d);
+            os_dir_close(&d);
             return true;
         }
-        closedir(d);
+        os_dir_close(&d);
     }
     return false;
 }
@@ -242,7 +236,7 @@ static const char *path_cstr(const File *f, uint64_t off, uint32_t *len) {
 
 static void free_files(SharedCache *c) {
     for (uint32_t i = 0; i < c->nfiles; i++)
-        if (c->files[i].data) munmap((void *)c->files[i].data, c->files[i].size);
+        if (c->files[i].data) os_file_unmap(c->files[i].data, c->files[i].size);
     c->nfiles = 0;
 }
 
@@ -332,7 +326,7 @@ SharedCacheError shared_cache_open(SharedCache **out, const char *path, const ui
             File f;
             if (!map_file(sub, &f)) continue; /* tolerated: its addresses are OUTSIDE */
             if (!header_ok(&f) || memcmp(f.data + H_UUID, e, 16) != 0) {
-                munmap((void *)f.data, f.size);
+                os_file_unmap(f.data, f.size);
                 goto fail;
             }
             c->files[c->nfiles++] = f;
@@ -350,7 +344,7 @@ SharedCacheError shared_cache_open(SharedCache **out, const char *path, const ui
                 c->files[c->nfiles++] = f;
                 symfile = &c->files[c->nfiles - 1];
             } else {
-                munmap((void *)f.data, f.size);
+                os_file_unmap(f.data, f.size);
             }
         }
     }

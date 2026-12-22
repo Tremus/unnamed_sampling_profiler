@@ -1,4 +1,4 @@
-/* GUI entry point (plan 4.9).
+/* GUI entry point.
  *   profiler [--fake] [--socket <path>] [--target <program or App.app>]
  *   profiler --fake --screenshot <png> [--view <name>] [--from <seconds>] [--at <seconds>] [--size WxH]
  * --fake starts profiler-helper --fake (next to this executable) and ingests
@@ -11,8 +11,17 @@
 #include <cui/cui.h>
 #include <cui/cui_app.h>
 
+#include "base/os_proc.h"
+#include "capture/backend.h"
 #include "ui/app.h"
 #include "ui/args.h"
+#include "ui/rate_label.h"
+
+#ifdef _WIN32
+#define HELPER_NAME "profiler-helper.exe"
+#else
+#define HELPER_NAME "profiler-helper"
+#endif
 
 static void usage(void)
 {
@@ -20,7 +29,8 @@ static void usage(void)
             "usage: profiler [--fake] [--socket <path>] [--target <program or App.app>]\n"
             "       profiler --fake --screenshot <png> [--view <name>] [--from <seconds>] [--at <seconds>]\n"
             "                 [--size WxH]\n"
-            "                 [--attach-filter <text>] [--flame-mode graph|chart] [--clear]\n                 [--filter hide-system|collapse-system|inlined|search=<text>[,...]] [--captures 1..5]\n");
+            "                 [--attach-filter <text>] [--flame-mode graph|chart] [--clear]\n                 [--filter hide-system|collapse-system|inlined|search=<text>[,...]] [--captures 1..5] [--rate 100|500|1000|2000|5000|10000]\n"
+            "                 [--helper <path>: the fake helper only, the elevated Start helper ignores it]\n");
 }
 
 int main(int argc, char **argv)
@@ -41,6 +51,15 @@ int main(int argc, char **argv)
         else if (!strcmp(s, "--flame-mode") && i + 1 < argc) opt.flame_mode = argv[++i];
         else if (!strcmp(s, "--filter") && i + 1 < argc) opt.filter = argv[++i];
         else if (!strcmp(s, "--clear")) opt.clear = true;
+        else if (!strcmp(s, "--rate") && i + 1 < argc) {
+            char *end;
+            long n = strtol(argv[++i], &end, 10);
+            if (*end || n < 0 || n > 10000 || ui_rate_index((uint32_t)n) < 0) {
+                fprintf(stderr, "profiler: --rate takes 100, 500, 1000, 2000, 5000 or 10000\n");
+                return 2;
+            }
+            opt.rate_hz = (uint32_t)n;
+        }
         else if (!strcmp(s, "--captures") && i + 1 < argc) {
             char *end;
             long n = strtol(argv[++i], &end, 10);
@@ -65,8 +84,8 @@ int main(int argc, char **argv)
         return 2;
     }
     opt.screenshot = png != NULL;
-    if (png && !opt.fake) {
-        fprintf(stderr, "profiler: --screenshot needs --fake (the image must not depend on a live capture)\n");
+    if (png && !opt.fake && !opt.socket_path) {
+        fprintf(stderr, "profiler: --screenshot needs --fake, or --socket at an endpoint nothing serves (the image must not depend on a live capture)\n");
         return 2;
     }
 
@@ -82,9 +101,11 @@ int main(int argc, char **argv)
     /* the helper sits next to this executable unless --helper says otherwise */
     char helper[1100];
     if (opt.fake && !opt.helper_path) {
-        const char *slash = strrchr(argv[0], '/');
-        if (slash) snprintf(helper, sizeof helper, "%.*s/profiler-helper", (int)(slash - argv[0]), argv[0]);
-        else snprintf(helper, sizeof helper, "profiler-helper");
+        if (os_proc_self_path(helper, sizeof helper) == OS_OK) {
+            size_t n = strlen(helper);
+            while (n > 0 && helper[n - 1] != '/' && helper[n - 1] != '\\') n--;
+            snprintf(helper + n, sizeof helper - n, "%s", HELPER_NAME);
+        } else snprintf(helper, sizeof helper, "%s", HELPER_NAME);
         opt.helper_path = helper;
     }
 

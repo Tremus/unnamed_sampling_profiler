@@ -1,14 +1,10 @@
-#ifdef __APPLE__
-#define _DARWIN_C_SOURCE
-#else
-#define _POSIX_C_SOURCE 200809L
-#endif
-/* T4a: the shared view state (src/ui/view_state.c) and the config file helpers. */
+/* The shared view state (src/ui/view_state.c) and the config file helpers. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
+#include "base/os_file.h"
+#include "test_env.h"
 #include "ui/args.h"
 #include "ui/config_dir.h"
 #include "ui/view_state.h"
@@ -78,25 +74,21 @@ int test_view_state(void)
     CHECK(!ui_parse_seconds("1x", &sec) && !ui_parse_seconds("nan", &sec) && !ui_parse_seconds("inf", &sec));
 
     /* config files: round trip under a private HOME, never the real one */
-    char home[] = "/tmp/prof-t4a-XXXXXX";
-    CHECK(mkdtemp(home) != NULL);
-    const char *old_home = getenv("HOME");
-    char saved_home[1100];
-    snprintf(saved_home, sizeof saved_home, "%s", old_home ? old_home : "");
-    setenv("HOME", home, 1);
-    unsetenv("XDG_CONFIG_HOME");
+    char home[300];
+    CHECK(os_temp_dir("prof-t4a-", home, sizeof home) == OS_OK);
+    TestEnv saved;
+    test_env_private(&saved, home);
     char buf[64], path[1100];
     CHECK(!ui_config_read("x.txt", buf, sizeof buf));
     CHECK(ui_config_write("x.txt", "dock1 [*A]"));
     CHECK(ui_config_read("x.txt", buf, sizeof buf) && strcmp(buf, "dock1 [*A]") == 0);
     CHECK(!ui_config_read("x.txt", buf, 4)); /* too big for the buffer */
     CHECK(ui_config_path(path, sizeof path, "x.txt"));
-    if (old_home) setenv("HOME", saved_home, 1); else unsetenv("HOME");
-    char cmd[1300];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);
-    CHECK(system(cmd) == 0);
+    CHECK(os_path_has_prefix(path, home));
+    test_env_restore(&saved);
+    test_rm_rf(home);
 
-    /* T4d: marks to range, the fit test, --from/--at, the list generation */
+    /* Marks to range, the fit test, --from/--at, the list generation */
     {
         uint64_t a = 0, b = 0, base = 1000000000, end = 1200000000;
         CHECK(view_marks_to_range(0.05, 0.12, base, end, &a, &b) && a == base + 50000000 && b == base + 120000000);

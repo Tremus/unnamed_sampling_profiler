@@ -1,4 +1,4 @@
-/* T4m: captures one after the other in one app (plan 4.9 "New capture"). Runs the
+/* Captures one after the other in one app. Runs the
  * real App offscreen (the screenshot path) against the fake helper:
  *   1. fake mode: three captures, each after the previous one ended; a fresh
  *      `profiler-helper --fake --once` per capture. After each: one helper child
@@ -10,23 +10,31 @@
  *      connection to the same helper process.
  * Own main: built twice, plain and under ThreadSanitizer (CMakeLists.txt). */
 #include <errno.h>
-#include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/wait.h>
-#include <dirent.h>
 #include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #include <libproc.h>
 #include <mach/mach.h>
 #endif
 
+#include "base/os_file.h"
+#include "base/os_proc.h"
+#include "base/os_thread.h"
+#include "base/os_time.h"
 #include "ipc/protocol.h"
+#include "ipc/transport.h"
 #include "ui/app.h"
+#ifdef _WIN32
+/* WaitNamedPipeW, in wait_endpoint only. After the project headers: winerror.h
+ * defines SEVERITY_ERROR, an enumerator of capture/events.h. */
+#include <windows.h>
+#endif
 
 #ifndef HELPER_PATH
 #define HELPER_PATH "profiler-helper"
@@ -44,7 +52,6 @@
 #endif
 #endif
 
-extern char **environ;
 static int failures;
 
 #define CHECK(cond) \
@@ -89,14 +96,24 @@ static long long vsize_mb(void)
 
 static int entries(const char *dir)
 {
-    DIR *d = opendir(dir);
+    OsDir *d;
     int n = 0;
-    struct dirent *e;
-    if (!d) return -1;
-    while ((e = readdir(d)))
-        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
-    closedir(d);
+    if (os_dir_open(dir, &d) != OS_OK) return -1;
+    while (os_dir_next(d, NULL)) n++;
+    os_dir_close(&d);
     return n;
+}
+
+/* Wait until the helper listens, without connecting (a connect would use up its one client). */
+static void wait_endpoint(const char *sock)
+{
+#ifdef _WIN32
+    wchar_t name[IPC_ENDPOINT_MAX];
+    if (!MultiByteToWideChar(CP_UTF8, 0, sock, -1, name, (int)(sizeof name / sizeof name[0]))) return;
+    for (int i = 0; i < 500 && !WaitNamedPipeW(name, 1); i++) os_sleep_ms(10);
+#else
+    for (int i = 0; i < 500 && access(sock, F_OK) != 0; i++) os_sleep_ms(10);
+#endif
 }
 
 static uint32_t cpu_samples(const App *a)
@@ -173,21 +190,26 @@ static void fake_captures(const char *tmp)
     if (threads() != t0 + TSAN_THREADS) fprintf(stderr, "threads: %d at the start, %d after app_destroy\n", t0, threads());
     CHECK(threads() == t0 + TSAN_THREADS);
     CHECK(llabs(vsize_mb() - v0) < 1024);
+#ifndef _WIN32
     int st;
     CHECK(waitpid(-1, &st, WNOHANG) == -1 && errno == ECHILD);
+#endif
 }
 
 /* One helper process that stays up, two GUI connections after each other. */
 static void persistent_helper(const char *tmp)
 {
     char sock[600];
+#ifdef _WIN32
+    (void)tmp;
+    snprintf(sock, sizeof sock, "\\\\.\\pipe\\t4m_persist_%llu", (unsigned long long)os_mono_ns());
+#else
     snprintf(sock, sizeof sock, "%s/persist.sock", tmp);
-    char *argv[] = { (char *)HELPER_PATH, (char *)"--fake", (char *)"--socket", sock, NULL };
-    pid_t hp;
-    CHECK(posix_spawn(&hp, HELPER_PATH, NULL, NULL, argv, environ) == 0);
-    struct stat sb;
-    for (int i = 0; i < 500 && stat(sock, &sb) != 0; i++) usleep(10000);
-    CHECK(stat(sock, &sb) == 0);
+#endif
+    const char *argv[] = { HELPER_PATH, "--fake", "--socket", sock, NULL };
+    OsProc hp;
+    CHECK(os_proc_spawn(&hp, HELPER_PATH, argv) == OS_OK);
+    wait_endpoint(sock);
 
     AppOptions opt;
     memset(&opt, 0, sizeof opt);
@@ -209,30 +231,40 @@ static void persistent_helper(const char *tmp)
         }
         app_destroy(a);
     }
-    int st;
-    CHECK(kill(hp, 0) == 0);                  /* the helper outlived both connections */
-    kill(hp, SIGTERM);
-    CHECK(waitpid(hp, &st, 0) == hp);
-    unlink(sock);
+    CHECK(os_proc_wait(&hp, 0, NULL) == OS_PROC_RUNNING); /* the helper outlived both connections */
+    os_proc_terminate(&hp);
+    CHECK(os_proc_wait(&hp, OS_WAIT_FOREVER, NULL) == OS_PROC_EXITED);
+#ifndef _WIN32
+    os_remove_file(sock);
     snprintf(sock, sizeof sock, "%s/persist.sock.lock", tmp);
-    unlink(sock);
+    os_remove_file(sock);
+#endif
 }
 
 int main(void)
 {
+    /* the fake's goldens assume no clamp (PROFILER_FAKE_TOP_RATE is for looking at the GUI) */
+#ifdef _WIN32
+    _putenv_s("PROFILER_FAKE_TOP_RATE", "");
+#else
+    unsetenv("PROFILER_FAKE_TOP_RATE");
+#endif
     char tmp[512];
-    const char *base = getenv("TMPDIR");
-    snprintf(tmp, sizeof tmp, "%s/t4m-XXXXXX", base && *base ? base : "/tmp");
-    if (!mkdtemp(tmp)) { perror("mkdtemp"); return 1; }
-    setenv("TMPDIR", tmp, 1); /* feed_start_fake's directories land here, and nowhere else */
+    if (os_temp_dir("t4m-", tmp, sizeof tmp) != OS_OK) { fprintf(stderr, "cannot make a temporary directory\n"); return 1; }
+    /* feed_start_fake's directories land here, and nowhere else */
+#ifdef _WIN32
+    _putenv_s("TMP", tmp);
+#else
+    setenv("TMPDIR", tmp, 1);
+#endif
 
     fake_captures(tmp);
     persistent_helper(tmp);
 
     char p[700];
-    for (int i = 0; i < 3; i++) { snprintf(p, sizeof p, "%s/cycle%d.png", tmp, i); unlink(p); }
-    for (int i = 0; i < 2; i++) { snprintf(p, sizeof p, "%s/persist%d.png", tmp, i); unlink(p); }
-    CHECK(rmdir(tmp) == 0); /* nothing else was left behind */
+    for (int i = 0; i < 3; i++) { snprintf(p, sizeof p, "%s/cycle%d.png", tmp, i); os_remove_file(p); }
+    for (int i = 0; i < 2; i++) { snprintf(p, sizeof p, "%s/persist%d.png", tmp, i); os_remove_file(p); }
+    CHECK(os_remove_dir(tmp) == OS_OK); /* nothing else was left behind */
     printf(failures ? "test_app_cycle: %d failures\n" : "test_app_cycle: ok\n", failures);
     return failures != 0;
 }

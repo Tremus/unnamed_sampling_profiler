@@ -1,4 +1,4 @@
-/* T3f: the background resolver (src/symbols/resolver.c) behind symbols.h.
+/* The background resolver (src/symbols/resolver.c) behind symbols.h.
  * Checks that a lookup answers "module+0x..." at once and the name later, that
  * adding a dSYM search path re-resolves a module (and removing it goes back),
  * that a missing or rebuilt file degrades to offsets, the shared cache region
@@ -103,7 +103,7 @@ static SymModule add(Symbols *s, const char *path, const uint8_t *uuid, uint32_t
     memset(&d, 0, sizeof d);
     d.path = path;
     d.path_len = path ? (uint32_t)strlen(path) : 0;
-    if (uuid) { d.flags = SYM_DESC_UUID_KNOWN; memcpy(d.uuid, uuid, 16); }
+    if (uuid) { d.id_kind = MODULE_ID_MACHO_UUID; d.id_len = 16; memcpy(d.id, uuid, 16); }
     d.epoch = epoch;
     return s->ops->add_module(s, &d);
 }
@@ -165,7 +165,7 @@ static void test_pending_then_name(Symbols *s, const char *bin, const BinInfo *b
     SymModuleInfo mi;
     CHECK(s->ops->module_info(s, m, &mi));
     CHECK(mi.state == SYM_STATE_DONE && mi.source == SYM_SOURCE_SYMBOL_TABLE);
-    CHECK((mi.flags & SYM_MODULE_UUID_KNOWN) && !(mi.flags & (SYM_MODULE_SYSTEM | SYM_MODULE_HAS_LINES)));
+    CHECK((mi.flags & SYM_MODULE_ID_KNOWN) && !(mi.flags & (SYM_MODULE_SYSTEM | SYM_MODULE_HAS_LINES)));
     CHECK(mi.function_count >= 8 && strcmp(mi.path, bin) == 0 && *mi.install_name == 0);
     CHECK(strstr(mi.error, "dSYM") != NULL);
 
@@ -249,7 +249,7 @@ static void test_search_path(Symbols *s, const char *dir, const BinInfo *ii)
 }
 
 /* A dSYM beside the binary, the binary stripped: names from the dSYM's
- * symbol table, not DWARF (plan 4.8 Names). */
+ * symbol table, not DWARF (symbols.h "Names"). */
 static void test_stripped_with_dsym(const char *dir, const BinInfo *ii)
 {
     /* its own instance: the same UUID as the copy above would find that module */
@@ -307,7 +307,7 @@ static void test_degrade(Symbols *s, const char *dir, const char *bin, const Bin
     SymModule p = add(s, p2, NULL, 7);
     CHECK(add(s, p2, NULL, 7) == p && add(s, p2, NULL, 8) != p);
     CHECK(wait_lookup(s, p, bi->burn_sqrt, 0, &lk) == SYM_RESOLVED && strcmp(lk.frames[0].name, "burn_sqrt") == 0);
-    CHECK(s->ops->module_info(s, p, &mi) && !(mi.flags & SYM_MODULE_UUID_KNOWN) && strcmp(mi.name, "pathonly") == 0);
+    CHECK(s->ops->module_info(s, p, &mi) && !(mi.flags & SYM_MODULE_ID_KNOWN) && strcmp(mi.name, "pathonly") == 0);
 
     /* UUID only, the path learned later */
     uint8_t v[16];
@@ -333,8 +333,10 @@ static void test_shared_cache(Symbols *s, SymModule target, const BinInfo *bi)
     }
     SymModuleDesc d;
     memset(&d, 0, sizeof d);
-    d.flags = SYM_DESC_UUID_KNOWN | SYM_DESC_SHARED_CACHE;
-    memcpy(d.uuid, uuid, 16);
+    d.flags = SYM_DESC_SHARED_CACHE;
+    d.id_kind = MODULE_ID_MACHO_UUID;
+    d.id_len = 16;
+    memcpy(d.id, uuid, 16);
     d.size = len;
     SymModule region = s->ops->add_module(s, &d);
     CHECK(region != 0);
@@ -448,8 +450,10 @@ static void test_threads(const char *dir, const BinInfo *bi, const BinInfo *ii)
     if (base && _dyld_get_shared_cache_uuid(uuid)) {
         SymModuleDesc d;
         memset(&d, 0, sizeof d);
-        d.flags = SYM_DESC_UUID_KNOWN | SYM_DESC_SHARED_CACHE;
-        memcpy(d.uuid, uuid, 16);
+        d.flags = SYM_DESC_SHARED_CACHE;
+        d.id_kind = MODULE_ID_MACHO_UUID;
+        d.id_len = 16;
+        memcpy(d.id, uuid, 16);
         mods[3] = s->ops->add_module(s, &d);
         offs[3] = (uint64_t)((const uint8_t *)strip_ptr(dlsym(RTLD_DEFAULT, "sqrt")) - base);
         n = 4;
@@ -510,7 +514,7 @@ static uint64_t sym_offset(const char *path, uint32_t cputype, const char *sym, 
     return off;
 }
 
-/* Plan 4.8 Names, each rule on its own: the binary's symbol table beats
+/* symbols.h "Names", each rule on its own: the binary's symbol table beats
  * DWARF (an asm label: DWARF's linkage name is "_renamed_sym"), an N_EXT
  * symbol beats a local one at the same offset (the local comes first in the
  * table), and a stripped binary takes names from the dSYM's symbol table,

@@ -1,4 +1,4 @@
-/* Overhead test target (plan 5.5, T5b). A real-time-priority thread stands in for an audio callback:
+/* Overhead test target. A real-time-priority thread stands in for an audio callback:
  * it wakes every block period (default 128 frames at 48 kHz, 2.667 ms), does a fixed amount of work,
  * and records how late it woke (against its absolute deadline) and how long the work took.
  * It prints percentiles of both at the end. Run it alone, then under the profiler, and compare.

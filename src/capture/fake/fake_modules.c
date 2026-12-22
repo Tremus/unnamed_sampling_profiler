@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "base/module_id.h"
+
 #define U(n) { (n), (n) + 1, (n) + 2, (n) + 3, (n) + 4, (n) + 5, (n) + 6, (n) + 7, \
                (n) + 8, (n) + 9, (n) + 10, (n) + 11, (n) + 12, (n) + 13, (n) + 14, (n) + 15 }
 
@@ -61,10 +63,11 @@ FakeModuleId fake_module_by_path(const char *path, size_t len)
     return FAKE_MOD_COUNT;
 }
 
-FakeModuleId fake_module_by_uuid(const uint8_t uuid[16])
+FakeModuleId fake_module_by_id(uint32_t id_kind, uint32_t id_len, const uint8_t *id)
 {
+    if (id_kind != MODULE_ID_MACHO_UUID || id_len != 16) return FAKE_MOD_COUNT;
     for (int i = 0; i < FAKE_MOD_COUNT; i++)
-        if (memcmp(fake_modules[i].uuid, uuid, 16) == 0) return (FakeModuleId)i;
+        if (memcmp(fake_modules[i].id, id, 16) == 0) return (FakeModuleId)i;
     return FAKE_MOD_COUNT;
 }
 

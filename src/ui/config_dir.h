@@ -4,10 +4,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* The user's own configuration directory for the profiler (plan 4.9): the GUI
+/* The user's own configuration directory for the profiler: the GUI
  * runs unprivileged, so this is always the invoking user's, never root's.
- * macOS: ~/Library/Application Support/profiler; elsewhere
- * $XDG_CONFIG_HOME/profiler or ~/.config/profiler. */
+ * macOS: ~/Library/Application Support/profiler; Windows: %APPDATA%\profiler;
+ * elsewhere $XDG_CONFIG_HOME/profiler or ~/.config/profiler. */
 
 /* Writes the path of file `name` inside the directory into buf and creates the
  * directory when missing. False when there is no home directory, the path does

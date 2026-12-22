@@ -1,13 +1,22 @@
-/* Recent launch configurations (T4b): the text form round-trips, including
+/* Recent launch configurations: the text form round-trips, including
  * arguments with spaces, quotes, tabs and backslashes; list rules; argument
  * splitting; the CMD_LAUNCH record. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
+#include "base/os_file.h"
+#include "base/os_path.h"
+#include "base/os_proc.h"
 #include "ipc/protocol.h"
 #include "ui/recents.h"
+
+/* An absolute path written "/x" needs a drive in front on Windows. */
+#ifdef _WIN32
+#define ABS "C:"
+#else
+#define ABS ""
+#endif
 
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -65,26 +74,28 @@ int test_recents(void)
     recents_clear(a);
     CHECK(a->count == 0);
 
-    /* argument splitting */
+    /* argument splitting (the Windows rules are in test_launch_args) */
     char w[256];
     CHECK(launch_split_args("", w, sizeof w) == 0);
+#ifndef _WIN32
     CHECK(launch_split_args("  a  \"b c\" 'd \"e\"' f\\ g \"h\\\"i\" ''", w, sizeof w) == 6);
     CHECK(strcmp(w, "a") == 0 && strcmp(w + 2, "b c") == 0 && strcmp(w + 6, "d \"e\"") == 0);
     CHECK(strcmp(w + 12, "f g") == 0 && strcmp(w + 16, "h\"i") == 0 && w[20] == 0);
+#endif
     CHECK(launch_split_args("\"open", w, sizeof w) == -1);
     CHECK(launch_split_args("aaaaaaaaaa", w, 5) == -1);
 
     /* the launch record */
     char err[128] = "";
     char *env[] = { "HOME=/h", "A=old", "PATH=/bin", NULL };
-    LaunchConfig lc = cfg("/bin/echo", "hi \"a b\"", "/tmp", "A=new\nZ=1");
+    LaunchConfig lc = cfg(ABS "/bin/echo", "hi \"a b\"", "/tmp", "A=new\nZ=1");
     CmdLaunch *m = launch_build_command(&lc, 7, 1000, 3, env, err, sizeof err);
     CHECK(m != NULL);
     if (m) {
         CHECK(m->h.type == CMD_LAUNCH && m->seq == 7 && m->rate_hz == 1000 && m->flags == 3);
         CHECK(m->argc == 3 && m->envc == 4 && m->h.size == RECORD_PAD(sizeof *m + m->strings_len));
         const char *s = m->strings;
-        const char *want[] = { "/bin/echo", "/tmp", "/bin/echo", "hi", "a b", "A=new", "Z=1", "HOME=/h", "PATH=/bin" };
+        const char *want[] = { ABS "/bin/echo", "/tmp", ABS "/bin/echo", "hi", "a b", "A=new", "Z=1", "HOME=/h", "PATH=/bin" };
         for (int i = 0; i < 9; i++) {
             CHECK(strcmp(s, want[i]) == 0);
             s += strlen(s) + 1;
@@ -92,34 +103,50 @@ int test_recents(void)
         CHECK((size_t)(s - m->strings) == m->strings_len);
         free(m);
     }
-    lc = cfg("/bin/echo", "\"open", "", "");
+    lc = cfg(ABS "/bin/echo", "\"open", "", "");
     CHECK(launch_build_command(&lc, 1, 1000, 0, env, err, sizeof err) == NULL && err[0]);
-    lc = cfg("/bin/echo", "", "", "NOEQUALS");
+    lc = cfg(ABS "/bin/echo", "", "", "NOEQUALS");
     CHECK(launch_build_command(&lc, 1, 1000, 0, env, err, sizeof err) == NULL);
     lc = cfg("", "", "", "");
     CHECK(launch_build_command(&lc, 1, 1000, 0, env, err, sizeof err) == NULL);
-    lc = cfg("/bin/echo", "", "", "");
+    lc = cfg(ABS "/bin/echo", "", "", "");
     m = launch_build_command(&lc, 1, 1000, 0, env, err, sizeof err); /* blank cwd: the GUI's own */
     CHECK(m && m->strings[strlen(m->strings) + 1] != 0);
     free(m);
 
-    /* the executable path is made absolute before launching */
-    char cwd0[1024];
-    CHECK(getcwd(cwd0, sizeof cwd0) != NULL);
-    lc = cfg("/bin/../bin/ls", "", "", "");
-    CHECK(launch_resolve_exe(&lc, err, sizeof err) && strcmp(lc.exe, "/bin/ls") == 0);
-    CHECK(chdir("/bin") == 0);
-    lc = cfg("./ls", "", "", "");
-    CHECK(launch_resolve_exe(&lc, err, sizeof err) && strcmp(lc.exe, "/bin/ls") == 0);
-    lc = cfg("ls", "", "", ""); /* a bare name is a file in the directory, not a PATH search */
-    CHECK(launch_resolve_exe(&lc, err, sizeof err) && strcmp(lc.exe, "/bin/ls") == 0);
-    CHECK(chdir(cwd0) == 0);
+    /* the executable path is made absolute before launching; the program under test is the executable that exists on every OS */
+    char cwd0[1024], self[1024], real[1024], sdir[1024], rel[1100];
+    CHECK(os_cwd(cwd0, sizeof cwd0) == OS_OK);
+    CHECK(os_proc_self_path(self, sizeof self) == OS_OK && os_real_path(self, real, sizeof real) == OS_OK);
+    size_t dl = os_path_dir_len(real);
+    memcpy(sdir, real, dl);
+    sdir[dl] = 0;
+    const char *base = os_path_basename(real);
+    const char *dbase = os_path_basename(sdir);
+    snprintf(rel, sizeof rel, "%s%s..%s%s%s%s", sdir, OS_PATH_SEP_STR, OS_PATH_SEP_STR, dbase, OS_PATH_SEP_STR, base);
+    lc = cfg(rel, "", "", "");
+    CHECK(launch_resolve_exe(&lc, err, sizeof err) && os_path_equal(lc.exe, real));
+    CHECK(os_chdir(sdir) == OS_OK);
+    snprintf(rel, sizeof rel, ".%s%s", OS_PATH_SEP_STR, base);
+    lc = cfg(rel, "", "", "");
+    CHECK(launch_resolve_exe(&lc, err, sizeof err) && os_path_equal(lc.exe, real));
+    lc = cfg(base, "", "", ""); /* a bare name is a file in the directory, not a PATH search */
+    CHECK(launch_resolve_exe(&lc, err, sizeof err) && os_path_equal(lc.exe, real));
+    CHECK(os_chdir(cwd0) == OS_OK);
     lc = cfg("./no-such-file-here", "", "", "");
     CHECK(!launch_resolve_exe(&lc, err, sizeof err) && err[0]);
-    lc = cfg("/tmp", "", "", "");
+    lc = cfg(sdir, "", "", ""); /* a directory */
     CHECK(!launch_resolve_exe(&lc, err, sizeof err));
     lc = cfg("./relative", "", "", "");
     CHECK(launch_build_command(&lc, 1, 1000, 0, env, err, sizeof err) == NULL && strstr(err, "absolute"));
+
+#ifdef _WIN32
+    /* environment names are case-insensitive: the user's "path" replaces the inherited "PATH" */
+    lc = cfg(ABS "/bin/echo", "", "", "path=x");
+    m = launch_build_command(&lc, 1, 1000, 0, env, err, sizeof err);
+    CHECK(m && m->envc == 3);   /* path=x, HOME, A (PATH dropped) */
+    free(m);
+#endif
 
     free(a);
     free(b);

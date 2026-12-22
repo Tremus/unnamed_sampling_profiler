@@ -1,4 +1,4 @@
-/* Shared cache reader (T3d). On macOS it opens the running system's cache
+/* Shared cache reader. On macOS it opens the running system's cache
  * (found by the UUID dyld reports for this process), resolves sin and sqrt as
  * dlsym gives them, and compares every function start of libsystem_m and the
  * local symbol ___findenv_locked with `dyld_info -function_starts`. Synthetic

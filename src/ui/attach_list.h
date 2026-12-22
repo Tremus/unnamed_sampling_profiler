@@ -6,7 +6,7 @@
 
 #include "capture/proclist.h"
 
-/* The attach picker's name filter (plan 3.1), with no CUI types so tests can
+/* The attach picker's name filter, with no CUI types so tests can
  * use it. */
 
 /* Does the entry pass the filter? Empty filter: yes. Otherwise the text, case

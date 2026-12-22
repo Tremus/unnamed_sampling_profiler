@@ -1,10 +1,10 @@
-/* dyld image events to module records (T1h). See decode_dyld.h for the
- * record layouts and plan 4.6 / 5.2 "Modules" for the rules.
+/* dyld image events to module records. See decode_dyld.h for the
+ * record layouts and decode_dyld.h for the rules.
  *
  * Per process: the modules sent and still loaded, in load order (for unloads
  * and for a fork's inherited images), the shared cache (from the process's
  * own SHARED_CACHE record: dyld/dyld/DyldDelegates.cpp getDyldCache and
- * dyldMain.cpp, R2), and the exec hold. Per thread: the path string being
+ * dyldMain.cpp), and the exec hold. Per thread: the path string being
  * assembled and the A record waiting for its B. */
 #include "capture/macos/decode_dyld.h"
 
@@ -29,7 +29,7 @@ struct DProc {
     DProc   *next;
     uint32_t pid;
     bool     holding;      /* an exec hold not yet filled */
-    bool     expect_dyld;  /* the in-cache dyld's MAP comes next (R2) */
+    bool     expect_dyld;  /* the in-cache dyld's MAP comes next */
     bool     cache_known, cache_sent;
     uint64_t hold;
     uint64_t exec_ns;
@@ -196,8 +196,9 @@ static EventModule *make_module(uint64_t *buf, uint16_t type, uint64_t time_ns, 
     e->size = size;
     e->pid = pid;
     if (uuid && !uuid_zero(uuid)) {
-        memcpy(e->uuid, uuid, 16);
-        flags |= MODULE_UUID_KNOWN;
+        memcpy(e->id, uuid, 16);
+        e->id_kind = MODULE_ID_MACHO_UUID;
+        e->id_len = 16;
     }
     e->flags = flags;
     e->path_len = path_len;
@@ -224,7 +225,7 @@ static void send_cache_region(DyldState *s, DProc *p, uint64_t time_ns, const Dy
 }
 
 /* Inside the process's shared cache. With the length known it is the range;
- * without it, a MAP with no fsid and no inode at or above the base (R2: dyld
+ * without it, a MAP with no fsid and no inode at or above the base (dyld
  * leaves both 0 for cache images on MAP; not on UNMAP). */
 static bool in_cache(const DProc *p, uint64_t base, bool use_ids, uint64_t fsid, uint64_t inode)
 {
@@ -236,7 +237,7 @@ static bool in_cache(const DProc *p, uint64_t base, bool use_ids, uint64_t fsid,
 static void on_cache(DyldState *s, DProc *p, const Image *im)
 {
     /* SHARED_CACHE may come twice (getDyldCache, then dyldMain.cpp after the
-     * restart in the cache, R2): the region is sent once per exec, so only
+     * restart in the cache): the region is sent once per exec, so only
      * an unsent one is updated. */
     if (p->cache_sent) return;
     p->cache_known = true;
@@ -277,7 +278,7 @@ static void on_map(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, co
     }
     if (cache) {
         if (p->expect_dyld) {
-            /* the in-cache dyld after the restart: a single cache image (R2) */
+            /* the in-cache dyld after the restart: a single cache image */
             p->expect_dyld = false;
             EventModule *e = make_module(buf, EVENT_MODULE_LOADED, time_ns, p->pid, im->base, 0, im->uuid, 0,
                                          im->path, im->path_len);
@@ -301,7 +302,7 @@ static void on_unmap(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, 
     uint64_t buf[MODULE_REC_MAX / 8];
     if (p->holding) {
         /* dyld restarted in the cache: the on-disk dyld gets this UNMAP and
-         * never a MAP (dyldMain.cpp ~1110, R2). It ran from the exec on, so
+         * never a MAP (dyldMain.cpp ~1110). It ran from the exec on, so
          * its load goes in the held place at the exec time. */
         p->holding = false;
         p->expect_dyld = true;
@@ -479,7 +480,8 @@ void dyld_note(DyldState *s, const EventModule *ev)
         p->cache_known = p->cache_sent = true;
         p->cache_base = ev->base;
         p->cache_size = ev->size;
-        memcpy(p->cache_uuid, ev->uuid, 16);
+        memset(p->cache_uuid, 0, 16);
+        if (ev->id_kind == MODULE_ID_MACHO_UUID && ev->id_len == 16) memcpy(p->cache_uuid, ev->id, 16);
         p->cache_path_len = ev->path_len < sizeof p->cache_path ? ev->path_len : 0;
         memcpy(p->cache_path, ev->path, p->cache_path_len);
         /* mac_task_images sends dyld before the region: an earlier image inside

@@ -10,12 +10,12 @@
 #include "capture/macos/kd_sys.h"
 #include "capture/macos/kd_types.h"
 
-/* kd_buf batches to plan 4.6 events. No syscalls: it runs on a recorded trace
- * as well as on the live stream. T1e decodes samples, context switches,
- * wake-ups and lost-event records; T1f adds the target filter and lifecycle,
- * T1h the module events.
+/* kd_buf batches to stream events (events.h). No syscalls: it runs on a recorded trace
+ * as well as on the live stream. It decodes samples, context switches,
+ * wake-ups and lost-event records, the target filter and lifecycle, and
+ * (decode_dyld.c) the module events.
  *
- * What T1e emits (plan 5.2 "Decoding"):
+ * What it emits:
  * - EVENT_SAMPLE from a kperf stack: PERF_GENERIC start (arg2 = action id)
  *   then CS_UHDR and CS_UDATA on the same thread. The action tells on-CPU from
  *   wait samples. A wait sample takes its duration and time from the thread's
@@ -23,10 +23,10 @@
  *   would have begun before the thread existed) gets SAMPLE_WAIT_UNKNOWN.
  * - EVENT_CONTEXT_SWITCH when either thread is a target thread, EVENT_WAKEUP
  *   when the woken thread is, with WAKEUP_IN_INTERRUPT from the per-CPU
- *   interrupt bracket (R2).
+ *   interrupt bracket.
  * - EVENT_LOST (LOST_IN_KERNEL) for every lost-events record; it drops every
  *   unfinished stack and clears the interrupt brackets.
- * - A target thread is, until T1f, one whose pid (from NEWTHREAD, EXEC or a
+ * - Without the lifecycle (below), a target thread is one whose pid (from NEWTHREAD, EXEC or a
  *   kperf stack, which kperf filters to the target's pid) is the config's pid.
  *
  * Order: records keep KERN_KDREADTR order. A sample is placed where its first
@@ -45,8 +45,8 @@
  *   _STATE, EVENT_MESSAGE, _STOPPED) into that order: it is emitted after
  *   every decoded record with time_ns <= its own and before any later one. The
  *   backend calls it only after it has fed every kd_buf read up to that time,
- *   so a decoder that holds records back (an unfinished stack, plan 4.6
- *   "Order") emits them first. A time below the last emitted one is raised.
+ *   so a decoder that holds records back (an unfinished stack) emits them
+ *   first. A time below the last emitted one is raised.
  * - decode_flush ends the stream: every held record is emitted (unfinished
  *   stacks are dropped). Called once, before the final EVENT_CAPTURE_STOPPED
  *   is inserted.
@@ -67,10 +67,10 @@ typedef struct {
     uint32_t action_wait;        /* KD_ACTION_WAIT */
     uint32_t hold_bytes;         /* records held back for unfinished stacks;
                                     0 = DECODE_HOLD_BYTES (tests use less) */
-    uint8_t  cache_uuid[16];     /* the helper's own shared cache (T1h): its */
+    uint8_t  cache_uuid[16];     /* the helper's own shared cache: its */
     uint64_t cache_size;         /* length, used when a process's cache has
                                     this UUID; 0 = unknown (decode_dyld.h) */
-    /* T1f, see "Target filter and lifecycle" below. */
+    /* See "Target filter and lifecycle" below. */
     uint32_t mode;               /* CaptureMode; 0 = not known (as attach) */
     uint32_t uid;                /* the user: an exec'd process must have
                                     real, effective and saved uid equal to it */
@@ -96,7 +96,7 @@ void     decode_destroy(Decoder *d);
 /* Counters for the selfcheck and tests. */
 typedef struct {
     uint64_t kd_events;   /* kd_bufs seen */
-    uint64_t lz_spurious; /* duplicate wait records dropped (R5) */
+    uint64_t lz_spurious; /* duplicate wait records dropped */
     uint64_t lost_records;/* KD_EV_LOST_EVENTS seen */
     uint64_t emitted;     /* records emitted */
     uint64_t samples_on_cpu, samples_wait;
@@ -111,7 +111,6 @@ typedef struct {
                                    before its stack began (rebuilt if it comes) */
     uint64_t inserts_dropped;   /* decode_insert records refused: malformed, or
                                    larger than the hold ring */
-    /* T1f */
     uint64_t samples_filtered;  /* stacks of threads not traced: not sent */
     uint64_t processes_created, execs, process_exits;
     uint64_t threads_created, threads_exited, threads_named;
@@ -121,18 +120,18 @@ typedef struct {
 
 void decode_stats(const Decoder *d, DecodeStats *out);
 
-/* ------------------------------------------ target filter and lifecycle (T1f)
+/* ------------------------------------------ target filter and lifecycle
  *
  * Traced processes are the target and, with CAPTURE_FOLLOW_CHILDREN, its
  * descendants. A thread's pid comes only from DBG_TRACE records (NEWTHREAD,
  * EXEC; user space cannot log that class) and the seed; a kperf stack gives
  * a thread of unknown pid the target's pid only while mode is not
- * CAPTURE_LAUNCHED and no seed was given (forged records, plan 5.2).
+ * CAPTURE_LAUNCHED and no seed was given (forged records).
  * Forwarded: samples of traced threads, switches where either side is one,
  * wake-ups of one; everything else is dropped. A CPU's idle thread (it logs
  * MACH_IDLE and has no user pid) is sent as tid 0, and so is a thread of an
  * excluded process.
- * Lifecycle (R1, docs/research/kdebug-lifecycle.md 6):
+ * Lifecycle (docs/research/kdebug-lifecycle.md section 6):
  * - EVENT_THREAD_CREATED at NEWTHREAD for a traced pid; an exec-copy thread
  *   (arg3 = 1) is held until its EXEC and dropped silently if it ends first.
  * - A child: NEWTHREAD arg3 = 0 logged by a traced thread for a pid that is
@@ -148,7 +147,7 @@ void decode_stats(const Decoder *d, DecodeStats *out);
  * - EVENT_PROCESS_EXITED at BSD_PROC_EXIT END, only when logged by a current
  *   thread of that pid whose pid came from DBG_TRACE records or the seed
  *   (the exec shadow process, and forged records, are ignored).
- * Set-id (plan 4.6): at every EXEC of a traced pid, unless offline, the
+ * Set-id: at every EXEC of a traced pid, unless offline, the
  * process is read with proc_info, but only once the new image runs: at the
  * first record logged by the EXEC's thread (EXEC is logged before the kernel
  * switches the pid to the new proc). Until then nothing of the process is
@@ -181,7 +180,7 @@ void decode_set_target_uniq(Decoder *d, uint64_t uniq);
  * The backend checks it after each batch and ends the capture. */
 uint32_t decode_ended(const Decoder *d);
 
-/* Module event counters (T1h). */
+/* Module event counters. */
 void decode_dyld_stats(const Decoder *d, DyldStats *out);
 
 #endif

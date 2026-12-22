@@ -1,4 +1,4 @@
-/* Phase 2 benchmark (T2v): ten simulated minutes of one thread sampled at
+/* Phase 2 benchmark: ten simulated minutes of one thread sampled at
  * 10 kHz (6 million on-CPU samples) with call stacks 8 to 19 frames deep,
  * ingested in simulated UI frames of 16 ms (160 samples) and folded into a
  * call tree after each. Prints bytes per sample (session arenas) and the
@@ -6,8 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
+#include "base/os_time.h"
 #include "session/ingest.h"
 
 #define CHECK(cond) \
@@ -36,12 +36,7 @@ static uint32_t bn_frames(void *ctx, const AggFrameRef *fr, uint32_t flags, AggF
 static bool bn_is_system(void *ctx, SymModule m) { (void)ctx; (void)m; return false; }
 static const AggResolver bn_resolver = { NULL, bn_frames, bn_is_system, NULL, NULL, NULL, NULL };
 
-static uint64_t now_ns(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-}
+static uint64_t now_ns(void) { return os_mono_ns(); }
 
 /* A stack out of 256 shapes: a binary tree in the outer frames (frame k from
  * the outside depends on bit k of the shape), so stacks share prefixes. Fills

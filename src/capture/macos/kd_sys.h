@@ -17,7 +17,7 @@
  * Every int-returning call returns 0 on success, otherwise an errno value
  * (EBUSY: ktrace is owned by another live process; EPERM: not root). */
 
-/* What the set-id check reads about a live process (T1f). */
+/* What the set-id check reads about a live process. */
 #define KD_PROC_SUGID    0x1u    /* set-id tainted (PROC_FLAG_PSUGID) */
 #define KD_PROC_PATH_MAX 4096u
 typedef struct KdProcInfo {
@@ -72,19 +72,19 @@ typedef struct KdSys {
      * configuring call, disarmed after teardown. */
     void (*guard)(void *ctx, bool armed);
 
-    /* T1f. KERN_KDTHRMAP after KERN_KDENABLE: the threads that existed then.
+    /* KERN_KDTHRMAP after KERN_KDENABLE: the threads that existed then.
      * The kernel hands it out once. *n entries are written (at most cap);
      * ENODATA when there is none. May be NULL (tests): no seed. */
     int (*kd_threadmap)(void *ctx, KdThreadMap *buf, size_t cap, size_t *n);
-    /* T1f. A live process's credentials, unique id and executable path
+    /* A live process's credentials, unique id and executable path
      * (proc_pidinfo, proc_pidpath). 0 or an errno. May be NULL: then every
      * check fails, and a check that fails excludes the process. */
     int (*proc_info)(void *ctx, int32_t pid, KdProcInfo *out);
-    /* T1h. The helper's own shared cache, UUID and length (mac_images.h
+    /* The helper's own shared cache, UUID and length (mac_images.h
      * mac_own_shared_cache), for DecodeConfig.cache_uuid/cache_size. 0 or an
      * errno. May be NULL: the length stays unknown. */
     int (*shared_cache)(void *ctx, uint8_t uuid[16], uint64_t *size);
-    /* T1h. At attach: the images of a live process from its dyld image list
+    /* At attach: the images of a live process from its dyld image list
      * (mac_images.h mac_task_images), each an EVENT_MODULE_LOADED record with
      * MODULE_AT_START at time_ns, in load order, given to fn (the backend
      * decode_insert()s them). 0, or EPERM when the task port is refused. May

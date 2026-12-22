@@ -1,5 +1,5 @@
 /* The synthetic backend: runs it on its simulated clock and checks the stream
- * (counts, order by time, the 3:1 ratio, the T0c rules, per-CPU and wait
+ * (counts, order by time, the 3:1 ratio, the events.h rules, per-CPU and wait
  * consistency, pause, stop and rate changes in mid-stream). */
 #include <stdbool.h>
 #include <stdio.h>
@@ -9,6 +9,9 @@
 #include "capture/backend.h"
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
+
+/* The fake backend only checks that LaunchSpec.user is set. */
+static const OsUser zero_user;
 
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -263,9 +266,9 @@ static Stats scan(const Stream *s, uint32_t grid_hz, int *fl)
         case EVENT_MODULE_LOADED: {
             const EventModule *e = (const EventModule *)h;
             FakeModuleId m = fake_module_by_path(e->path, e->path_len);
-            SCHECK(m != FAKE_MOD_COUNT && fake_module_by_uuid(e->uuid) == m);
+            SCHECK(m != FAKE_MOD_COUNT && fake_module_by_id(e->id_kind, e->id_len, e->id) == m && e->id_kind == MODULE_ID_MACHO_UUID && e->id_len == 16);
             SCHECK(e->base == fake_modules[m].base && e->size == fake_modules[m].size);
-            SCHECK(e->flags & MODULE_UUID_KNOWN);
+            SCHECK(e->id_kind == MODULE_ID_MACHO_UUID);
             SCHECK(((e->flags & MODULE_SHARED_CACHE) != 0) == (m == FAKE_MOD_CACHE));
             if (m == FAKE_MOD_CACHE) st.cache_events++;
             if (m == FAKE_MOD_SYSTEM || m == FAKE_MOD_PTHREAD || m == FAKE_MOD_LIBM) /* inside the cache */
@@ -303,7 +306,7 @@ static Stats scan(const Stream *s, uint32_t grid_hz, int *fl)
 
 static CaptureConfig full_cfg(void)
 {
-    CaptureConfig c = { 1000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN };
+    CaptureConfig c = { 1000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN, NULL };
     return c;
 }
 
@@ -319,7 +322,7 @@ static LaunchSpec spec(void)
 {
     static const char *argv[] = { "/fake/bin/target", NULL };
     static const char *envp[] = { NULL };
-    LaunchSpec s = { "/fake/bin/target", argv, envp, "/", 501, 20 };
+    LaunchSpec s = { "/fake/bin/target", argv, envp, "/", &zero_user };
     return s;
 }
 
@@ -402,7 +405,7 @@ int test_fake_backend(void)
 
     /* 10 kHz, the largest legal rate, in 100 ms steps: bounded, ordered. */
     {
-        CaptureConfig cfg = { 10000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN };
+        CaptureConfig cfg = { 10000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN, NULL };
         Backend *b = launched(&failures, &cfg);
         Stream s;
         stream_init(&s);
@@ -416,7 +419,7 @@ int test_fake_backend(void)
     /* Attach, no flags: no child, no wait samples, modules at start. */
     {
         Backend *b = make(&failures);
-        CaptureConfig cfg = { 1000, 0 };
+        CaptureConfig cfg = { 1000, 0, NULL };
         CHECK(b->ops->attach(b, &cfg, 12345) == BACKEND_ERR_NO_PROCESS);
         CHECK(b->ops->attach(b, &cfg, FAKE_PID_TARGET) == BACKEND_OK);
         Stream s;
@@ -435,7 +438,7 @@ int test_fake_backend(void)
         Backend *b = make(&failures);
         uint32_t pid = 0;
         LaunchSpec ls = spec();
-        CaptureConfig bad = { 5, 0 }, badflag = { 1000, 0x80 }, ok = full_cfg();
+        CaptureConfig bad = { 5, 0, NULL }, badflag = { 1000, 0x80, NULL }, ok = full_cfg();
         CHECK(b->ops->launch(b, &bad, &ls, &pid) == BACKEND_ERR_INVALID);
         CHECK(b->ops->launch(b, &badflag, &ls, &pid) == BACKEND_ERR_INVALID);
         CHECK(b->ops->pause(b) == BACKEND_ERR_STATE);
@@ -587,7 +590,7 @@ int test_fake_backend(void)
 
     /* Control calls before the first poll never split the T0 records. */
     {
-        CaptureConfig cfg = { 1000, 0 };
+        CaptureConfig cfg = { 1000, 0, NULL };
         int pass;
         for (pass = 0; pass < 3; pass++) {
             Backend *b = make(&failures);
@@ -642,7 +645,7 @@ int test_fake_backend(void)
     {
         CHECK(fake_module_by_path("/fake/bin/child", 15) == FAKE_MOD_CHILD);
         CHECK(fake_module_by_path("/fake/bin/chil", 14) == FAKE_MOD_COUNT);
-        CHECK(fake_module_by_uuid(fake_modules[FAKE_MOD_LIBM].uuid) == FAKE_MOD_LIBM);
+        CHECK(fake_module_by_id(MODULE_ID_MACHO_UUID, 16, fake_modules[FAKE_MOD_LIBM].id) == FAKE_MOD_LIBM);
         CHECK(fake_stub_find(FAKE_MOD_TARGET, fake_modules[FAKE_MOD_TARGET].base + 0x805) == 0);
         CHECK(fake_stub_find(FAKE_MOD_TARGET, fake_modules[FAKE_MOD_TARGET].base + 0x900) == -1);
     }

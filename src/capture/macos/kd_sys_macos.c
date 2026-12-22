@@ -131,7 +131,7 @@ static int sys_kd_read(void *c, KdBuf *buf, size_t cap, size_t *n)
     return 0;
 }
 
-/* T1f. bsd/kern/kdebug.c kdbg_copyout_thread_map: EINVAL unless the buffer
+/* bsd/kern/kdebug.c kdbg_copyout_thread_map: EINVAL unless the buffer
  * holds the whole map, and the map is freed once copied out. */
 static int sys_kd_threadmap(void *c, KdThreadMap *buf, size_t cap, size_t *n)
 {
@@ -144,7 +144,7 @@ static int sys_kd_threadmap(void *c, KdThreadMap *buf, size_t cap, size_t *n)
     return 0;
 }
 
-/* T1f. Credentials from PROC_PIDT_SHORTBSDINFO (bsd/sys/proc_info.h
+/* Credentials from PROC_PIDT_SHORTBSDINFO (bsd/sys/proc_info.h
  * proc_bsdshortinfo; PROC_FLAG_PSUGID is P_SUGID, bsd/kern/proc_info.c), the
  * unique id from PROC_PIDUNIQIDENTIFIERINFO, the path from proc_pidpath. arg 1
  * makes both proc_pidinfo flavors find a zombie too (bsd/kern/proc_info.c
@@ -234,7 +234,7 @@ static void sys_sleep_ms(void *c, uint32_t ms)
 
 /* ---------------------------------------------------------------- guard */
 
-/* ktrace outlives its owner (R1: bsd/kern/kern_ktrace.c), so a helper that
+/* ktrace outlives its owner (bsd/kern/kern_ktrace.c), so a helper that
  * dies with the session configured would leave the machine tracing. While
  * armed, exit() and fatal signals restore first. SIGINT and SIGTERM are the
  * helper's own (they end its loop, which stops the capture normally);
@@ -283,7 +283,7 @@ static void sys_guard(void *c, bool armed)
     g_armed = armed ? 1 : 0;
 }
 
-/* T1h (mac_images.c). */
+/* Images (mac_images.c). */
 static int sys_shared_cache(void *c, uint8_t uuid[16], uint64_t *size)
 {
     (void)c;
@@ -316,8 +316,8 @@ static const KdSys g_sys = {
 
 const KdSys *kd_sys_macos(void) { return &g_sys; }
 
-/* macOS major versions the kdebug layouts were checked against (plan 5.3):
- * the R1/R2 source reading (xnu-12377, macOS 26) and the spike run (27.0.1). */
+/* macOS major versions the kdebug layouts were checked against:
+ * the xnu source reading of docs/research/kdebug-*.md (xnu-12377, macOS 26) and the spike run (27.0.1). */
 int kd_sys_macos_version(int *major, int *minor, int *patch)
 {
     char v[32] = { 0 };
@@ -350,6 +350,6 @@ Backend *backend_create_native(BackendStatus *status)
         return NULL;
     }
     Backend *b = mac_backend_create(&g_sys, status);
-    if (b) mac_backend_set_proc(b, mac_proc_real()); /* T1g: launch, exit watch, attach seeding */
+    if (b) mac_backend_set_proc(b, mac_proc_real()); /* launch, exit watch, attach seeding */
     return b;
 }

@@ -1,5 +1,5 @@
 /* Unprivileged tests of the macOS backend's session logic and state machine
- * over a fake system layer (T1d). Lives here, not in tests/, because it names
+ * over a fake system layer. Lives here, not in tests/, because it names
  * kperf and kdebug calls; tests/test_main.c calls test_macos_capture(). */
 #include <errno.h>
 #include <stdbool.h>
@@ -36,7 +36,7 @@ typedef struct {
     uint64_t    ticks;
     bool        armed;
     uint64_t    period;
-    uint32_t    actions;    /* the kernel's kperf action count: it only grows (T5g) */
+    uint32_t    actions;    /* the kernel's kperf action count: it only grows */
     int         count_calls;/* kperf_action_count_set calls */
 } Fake;
 
@@ -122,8 +122,8 @@ static const KdSys fake_sys = {
     f_reset, f_action_count, f_samplers, f_filter, f_timer_count, f_period, f_timer_action,
     f_lazy_thr, f_lazy_act, f_sample, f_ns_to_ticks,
     f_now, f_timebase, f_wall, f_ncpu, f_self, f_sleep, f_guard,
-    NULL, NULL, /* kd_threadmap, proc_info (T1f) */
-    NULL, NULL, /* shared_cache, images (T1h) */
+    NULL, NULL, /* kd_threadmap, proc_info */
+    NULL, NULL, /* shared_cache, images */
 };
 
 static void fake_reset(void)
@@ -228,7 +228,7 @@ static void test_start_order(void)
     kds_teardown(&s);
 }
 
-/* T5g: another tool left the kernel's action count at 32 (kperf_reset does
+/* Another tool left the kernel's action count at 32 (kperf_reset does
  * not shrink it): the start asks upward and keeps 32; at 2 one call does; a
  * count no request can reach names the call and its errno. */
 static void test_action_count(void)
@@ -731,7 +731,7 @@ static void test_backend_rate_stall(void)
     b->ops->destroy(b);
 }
 
-/* T1f: the thread map (KERN_KDTHRMAP) seeds the decoder at start. kernel_task's
+/* The thread map (KERN_KDTHRMAP) seeds the decoder at start. kernel_task's
  * threads (valid 1, "kernel_task") and invalid entries get pid 0, so an idle
  * thread among them is sent as tid 0; launchd's (valid 1, another name) keeps
  * pid 1; the target's threads are announced (no task port list here); and a
@@ -818,7 +818,7 @@ static void test_backend_thread_map(void)
     b->ops->destroy(b);
 }
 
-/* T1f: attach where KERN_KDTHRMAP is not available but the task port lists
+/* Attach where KERN_KDTHRMAP is not available but the task port lists
  * the target's threads: they seed the decoder too, so no kperf-stack pid is
  * guessed and a child forked by a listed thread is followed. */
 static int ap_owner(uint32_t pid, uint32_t *ruid) { (void)pid; *ruid = 501; return 0; }
@@ -882,8 +882,8 @@ static void test_backend_attach_threads(void)
 int test_macos_capture(void)
 {
     failures = 0;
-    test_backend_thread_map(); /* T1f */
-    test_backend_attach_threads(); /* T1f */
+    test_backend_thread_map();
+    test_backend_attach_threads();
     test_typefilter();
     test_buffer_size();
     test_ticks_to_ns();

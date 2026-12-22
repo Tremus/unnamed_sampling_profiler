@@ -1,12 +1,12 @@
-/* Attach picker (plan 3.1, Attach): the user's processes with a name filter.
+/* Attach picker: the user's processes with a name filter.
  * The list is the platform's (capture/proclist.h), re-read about once a second
  * and on Refresh; it is not model data, so this file keeps it. The view does
  * not talk to the helper: choosing Attach leaves a request that the app takes
  * after the frame (view_attach_take_request) and sends as CMD_ATTACH. */
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
+#include "base/os_time.h"
 #include "capture/proclist.h"
 #include "ui/attach_list.h"
 #include "ui/view.h"
@@ -32,12 +32,7 @@ static struct {
     uint32_t  request_pid;
 } g_attach;
 
-static uint64_t now_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
+static uint64_t now_ns(void) { return os_mono_ns(); }
 
 static void refresh(void)
 {

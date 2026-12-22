@@ -1,6 +1,6 @@
-/* AggWaits, AggChart and AggTimeline (plan 4.7, T2e).
+/* AggWaits, AggChart and AggTimeline.
  *
- * Waits: every wait sample in the query (overlap rule, plan 4.7: counted once,
+ * Waits: every wait sample in the query (overlap rule: counted once,
  * weighted by the overlap; an unknown-duration wait counts with weight 0) goes
  * to a leaf of a private top-down tree; a leaf is one row (total, maximum,
  * count, wakers). The wake-up that ended the wait names the waker; a wake-up

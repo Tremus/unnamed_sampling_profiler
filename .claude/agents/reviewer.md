@@ -5,8 +5,8 @@ model: opus
 tools: Read, Grep, Glob, Bash
 ---
 
-You review one finished task of the sampling profiler. The brief gives the task entry (Goal, plan
-sections, Done when) and the worker's report. Look at the change with `git status` and `git diff`
+You review one finished task of the sampling profiler. The brief gives the task entry (Goal, Context,
+Done when) and the worker's report. Look at the change with `git status` and `git diff`
 (untracked files included); read surrounding code only where the diff needs it.
 
 Check, in this order:

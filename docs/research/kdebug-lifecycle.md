@@ -1,4 +1,4 @@
-# kdebug process and thread lifecycle events (R1)
+# kdebug process and thread lifecycle events
 
 Source: xnu tag `xnu-12377.121.6` (github.com/apple-oss-distributions/xnu, cloned to /tmp/xnu/src), paths
 below are relative to it. Ids checked against the SDK `<sys/kdebug.h>` with `tools/spike/kdebug_ids.c`.
@@ -71,7 +71,7 @@ logs `_PREV` (thread.c:~513). Exit status (arg2) is the BSD wait status: `exit(n
     Every old thread, including the caller, logs THREAD_TERMINATE and TERMINATE_PID (old task is not an exec
     copy) AFTER EXEC, with the SAME pid. These late events must be swallowed (keyed by old tids), not
     attributed to the new image. Key thread liveness by tid, never by pid.
-  - The calling thread does not keep its tid. Decision made (option a, sec 6); T0c's exec rule changes.
+  - The calling thread does not keep its tid. Decision: option a (sec 6).
   - The old proc becomes a "shadow" (`P_REF_SHADOW` first set at kern_fork.c:1004 on the new proc, moved to the old proc at kern_exec.c:5912-5913; `proc_is_shadow`, kern_exit.c:2714)
     and exits through `proc_exit`: STRING_PROC_EXIT and PROC_EXIT START/END with the SAME pid and a status
     that is meaningless. Not a process exit. Rule: PROC_EXIT counts only when no live (post-exec) thread of
@@ -88,9 +88,8 @@ logs `_PREV` (thread.c:~513). Exit status (arg2) is the BSD wait status: `exit(n
   and clear it at EXEC (a forked child shares the parent's address space until exec).
 - Set-id: no event. No kdebug call in kern_prot.c; EXEC and BSD_PROC_EXEC carry no credentials (only fsid,
   fileid, meta flags). `setuid` etc. appear only as syscall events and say nothing about exec of a set-id
-  file. T1f/T1g must read credentials after the fact (proc_pidinfo `PROC_PIDT_SHORTBSDINFO`, uid vs ruid; unchecked here
-) and fail closed, as the task note says. Expect a race for a
-  child that has already run.
+  file. The backend must read credentials after the fact (proc_pidinfo `PROC_PIDT_SHORTBSDINFO`, uid vs ruid; unchecked
+  here) and fail closed: a set-id process is never traced. Expect a race for a child that has already run.
 - Pre-existing threads: no events. At enable, `KERN_KDENABLE` calls `_threadmap_init` (kdebug.c:~2955) and
   `KERN_KDREADCURTHRMAP` / `KERN_KDTHRMAP` return `kd_threadmap {u64 thread; int valid /* pid */; char
   command[20]}` (bsd/sys/kdebug_private.h:478-488, `_resolve_threads` kdebug.c:1683). The spike does not use
@@ -147,7 +146,7 @@ Not verified, run as root:
 ## 6. Recommended implementation
 
 Backend-private decoder (src/capture/macos/, about 300 lines): tid -> (pid, unique id) hash in an arena,
-seeded from `KERN_KDTHRMAP` (kernel_task -> pid 0). One definite typefilter for T1d/T1e, class/subclass pairs:
+seeded from `KERN_KDTHRMAP` (kernel_task -> pid 0). One definite typefilter for the backend, class/subclass pairs:
 (DBG_TRACE, DBG_TRACE_DATA), (DBG_TRACE, DBG_TRACE_STRING), (DBG_TRACE, DBG_TRACE_INFO),
 (DBG_BSD, DBG_BSD_PROC). DBG_BSD_EXCP_SC is NOT included: it costs two events per syscall for every process.
 Sec 4's "syscall END arg4 gives tid -> pid" is therefore dropped; tid -> pid comes from NEWTHREAD, the seeded
@@ -168,4 +167,20 @@ loss, task-port thread, kernel thread terminate; recorded kd_buf arrays.
 
 DECISION (made, option a): the calling thread gets a new tid at exec; the backend emits THREAD_EXITED(old)
 + THREAD_CREATED(new), as in the EXEC rule above. It matches the kernel and keeps tid unique per thread
-lifetime. T0c's exec rule (calling thread survives) is superseded.
+lifetime. An earlier draft of the event stream let the calling thread survive exec; that is superseded.
+
+## Outcome
+
+Built in the backend decoder (`src/capture/macos/decode.c`). The child, failed-exec, rename and exit rules are
+tested only with hand-built records: neither recorded trace has a child, a failed exec, a thread rename or a process
+exit.
+
+Lost events: a launched target's thread whose creation records fall in a lost-events gap is not recognised for the
+rest of the capture, because thread membership is learned from exec and new-thread records (`test_after_lost`).
+Re-reading the kernel's thread map after each loss would fix it; not built (v1 limit). The detector itself has fired
+on real hardware (a forced loss in the selftest, macOS 27.0.1).
+
+Followed children get lifecycle events but no stacks: kperf's sampling filter is one pid per action
+(`kperf_action_filter_set_by_pid`, -1 = all), with no pid-set or task-group filter, and at most 8 timers. Stacks for
+children would need a filter of -1 (all processes) with the decoder dropping samples of untraced threads (it already
+counts these as `samples_filtered`), at a kernel buffer and overhead cost that was never measured.

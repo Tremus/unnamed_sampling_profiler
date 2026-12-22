@@ -1,4 +1,4 @@
-/* Incremental folding and worker rebuilds (src/session/agg_live.c, T2g).
+/* Incremental folding and worker rebuilds (src/session/agg_live.c).
  *
  * 1. The fake backend's stream at 10 kHz, with a rate change and a pause,
  *    ingested a few records at a time: after every publish, results folded
@@ -17,18 +17,19 @@
  *    (profile, waits, chart, timeline) every few frames while folding and
  *    reading their results. Run under ThreadSanitizer as agg_live_tsan
  *    (AGG_LIVE_TEST_MAIN). The last result equals a full build. */
-#include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
+#include "base/os_thread.h"
 #include "capture/backend.h"
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
 #include "session/agg_live.h"
 #include "session/ingest.h"
+
+/* The fake backend only checks that LaunchSpec.user is set. */
+static const OsUser zero_user;
 
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -345,7 +346,7 @@ static SymModule fw_add_module(Symbols *s, const SymModuleDesc *d)
     (void)s;
     FakeModuleId m = fake_module_by_path(d->path, d->path_len);
     if (m == FAKE_MOD_COUNT)
-        m = fake_module_by_uuid(d->uuid);
+        m = fake_module_by_id(d->id_kind, d->id_len, d->id);
     return m == FAKE_MOD_COUNT ? FAKE_MOD_COUNT + 1u : m + 1u; /* stateless: any thread */
 }
 
@@ -463,8 +464,8 @@ static bool stream_init(Stream *f, uint32_t rate_hz)
         return false;
     static const char *argv[] = { "/fake/bin/target", NULL };
     static const char *envp[] = { NULL };
-    CaptureConfig cfg = { rate_hz, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN };
-    LaunchSpec ls = { "/fake/bin/target", argv, envp, "/", 501, 20 };
+    CaptureConfig cfg = { rate_hz, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN, NULL };
+    LaunchSpec ls = { "/fake/bin/target", argv, envp, "/", &zero_user };
     uint32_t pid = 0;
     if (f->b->ops->launch(f->b, &cfg, &ls, &pid) != BACKEND_OK) {
         f->b->ops->destroy(f->b);
@@ -517,7 +518,7 @@ static void stream_release(Stream *f)
     session_release(&f->s);
 }
 
-/* ------------------------------------------------ AggSource checks (T4l) */
+/* ------------------------------------------------ AggSource checks */
 
 static int hit_order(const void *pa, const void *pb)
 {
@@ -1285,7 +1286,7 @@ typedef struct {
     int      ok;
 } Threads;
 
-static void ingest_yield(void *ctx) { (void)ctx; sched_yield(); }
+static void ingest_yield(void *ctx) { (void)ctx; os_yield(); }
 
 static void *ingest_main(void *arg)
 {
@@ -1294,10 +1295,10 @@ static void *ingest_main(void *arg)
     int poll = 0;
     /* real time per simulated ms: under ThreadSanitizer frames are slow, so
      * give the test thread more of them while the data grows */
-    struct timespec pace = { 0, g_threads_only ? 5000000 : 1000000 };
+    uint32_t pace_ms = g_threads_only ? 5u : 1u;
     while (poll < 400 && stream_step(t->f, poll, 3, ingest_yield, NULL, buf)) {
         poll++;
-        nanosleep(&pace, NULL);
+        os_sleep_ms(pace_ms);
     }
     free(buf);
     t->ok = poll > 190;
@@ -1311,7 +1312,7 @@ static void *symbols_main(void *arg)
     while (!atomic_load_acquire_u32(&t->gen_stop)) {
         atomic_store_release_u64(&g_gen, atomic_load_acquire_u64(&g_gen) + 1u);
         for (int i = 0; i < 50; i++)
-            sched_yield();
+            os_yield();
     }
     return NULL;
 }
@@ -1367,9 +1368,9 @@ static void test_threads(void)
     qs[5] = base_query(QUERY_ON_CPU);
     qs[5].flags = QUERY_INLINED;
 
-    pthread_t ti, ts;
-    CHECK(pthread_create(&ti, NULL, ingest_main, &th) == 0);
-    CHECK(pthread_create(&ts, NULL, symbols_main, &th) == 0);
+    OsThread ti, ts;
+    CHECK(os_thread_start(&ti, ingest_main, &th));
+    CHECK(os_thread_start(&ts, symbols_main, &th));
     uint32_t frames = 0, changes = 0, seen[4] = { 0, 0, 0, 0 };
     int bad = 0;
     for (;;) {
@@ -1414,11 +1415,11 @@ static void test_threads(void)
         frames++;
         if (last)
             break;
-        sched_yield();
+        os_yield();
     }
-    pthread_join(ti, NULL);
+    os_thread_join(&ti);
     atomic_store_release_u32(&th.gen_stop, 1u);
-    pthread_join(ts, NULL);
+    os_thread_join(&ts);
     CHECK(th.ok);
     CHECK(bad == 0);
     CHECK(seen[0] > 0 && seen[1] > 0 && seen[2] > 0 && seen[3] > 0);
@@ -1464,7 +1465,7 @@ static void test_threads(void)
     free(f);
 }
 
-/* -------------------------------------------------------- 5. source (T4l) */
+/* -------------------------------------------------------- 5. source */
 
 /* The AggSource through an AggLive, on random stacks while part of B resolves
  * (g_cache_gen) and the selected function changes: after every batch the
@@ -1589,9 +1590,9 @@ static void test_source_threads(void)
     qs[2] = base_query(QUERY_ON_CPU);
     qs[2].flags = QUERY_HIDE_SYSTEM | QUERY_FOLD_STUBS | QUERY_INLINED;
     agg_live_set_query(l, &qs[0]);
-    pthread_t ti, ts;
-    CHECK(pthread_create(&ti, NULL, ingest_main, &th) == 0);
-    CHECK(pthread_create(&ts, NULL, symbols_main, &th) == 0);
+    OsThread ti, ts;
+    CHECK(os_thread_start(&ti, ingest_main, &th));
+    CHECK(os_thread_start(&ts, symbols_main, &th));
     uint32_t frames = 0, seen = 0, changes = 0;
     int bad = 0;
     AggFuncKey cur;
@@ -1627,7 +1628,7 @@ static void test_source_threads(void)
         /* hold a function for a few frames sometimes, so builds can finish */
         if (frames % 16 < 4)
             for (int i = 0; i < 3 && !last; i++) {
-                sched_yield();
+                os_yield();
                 session_snapshot(&f->s, &snap);
                 src = agg_live_frame(l, &snap, &fw_resolver);
                 if (src) {
@@ -1638,11 +1639,11 @@ static void test_source_threads(void)
         frames++;
         if (last)
             break;
-        sched_yield();
+        os_yield();
     }
-    pthread_join(ti, NULL);
+    os_thread_join(&ti);
     atomic_store_release_u32(&th.gen_stop, 1u);
-    pthread_join(ts, NULL);
+    os_thread_join(&ts);
     CHECK(th.ok);
     CHECK(bad == 0);
 
@@ -1693,6 +1694,11 @@ int test_agg_live(void)
 #ifdef AGG_LIVE_TEST_MAIN
 int main(void)
 {
+#ifdef _WIN32
+    _putenv_s("PROFILER_FAKE_TOP_RATE", ""); /* the goldens assume no clamp */
+#else
+    unsetenv("PROFILER_FAKE_TOP_RATE");
+#endif
     g_threads_only = getenv("AGL_ALL") == NULL;
     int f = test_agg_live();
     if (f) fprintf(stderr, "%d check(s) failed\n", f);

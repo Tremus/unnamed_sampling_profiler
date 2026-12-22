@@ -1,4 +1,4 @@
-/* T1f: the real KdSys proc_info (kd_sys_macos.c) on processes this test owns,
+/* The real KdSys proc_info (kd_sys_macos.c) on processes this test owns,
  * unprivileged: itself, and an exited child that is not reaped yet (a
  * zombie), which the set-id check must still be able to read. */
 #include <errno.h>

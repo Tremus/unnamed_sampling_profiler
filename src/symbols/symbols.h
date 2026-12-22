@@ -4,21 +4,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Symbolication (plan 3.5, 4.8). Turns (module, offset) into function names,
+#include "base/module_id.h"
+
+/* Symbolication. Turns (module, offset) into function names,
  * source lines and inlined frames, without ever making the caller wait for a
  * file to be read.
  *
  * Images, not mappings. A module here is one image: one binary or dylib,
- * identified by its UUID (or by its path when the UUID is unknown). Where it
+ * identified by its id (base/module_id.h: a Mach-O UUID, a PE's
+ * TimeDateStamp and SizeOfImage), or by its path when the id is unknown. Where it
  * was mapped, in which process and when, is the session's time-aware module
- * map (plan 4.7, 5.4.5); that map stores the SymModule id it got from
+ * map; that map stores the SymModule id it got from
  * add_module. Lookups take the offset from the image's load address (the
  * address of its Mach-O header), offset = address - base, so one image loaded
  * at different bases (ASLR, followed children, later captures) shares one id
  * and one set of tables.
  *
  * The shared cache. A backend may report the dyld shared cache as one region
- * (its base and the cache's UUID, once per process; plan 5.4.4). The session
+ * (its base and the cache's UUID, once per process). The session
  * registers that with SYM_DESC_SHARED_CACHE and looks up offsets from the
  * cache base. Once the cache is read, a lookup returns the image inside it
  * that the offset falls in: SymLookup.module is that image's own id, which the
@@ -30,8 +33,8 @@
  * Sources, in order of preference: a dSYM whose UUID matches (next to the
  * binary, then the search paths), the binary's own symbol table (for a system
  * library: the shared cache images' own symbol tables, plus a .symbols file or
- * main-file local symbols where the cache has them, plan 5.4.6), then function starts of a stripped binary, named "module+0x<start>".
- * All parsing is our own (Mach-O, DWARF, shared cache), plan 5.4.8.
+ * main-file local symbols where the cache has them), then function starts of a stripped binary, named "module+0x<start>".
+ * All parsing is our own (Mach-O, DWARF, shared cache).
  *
  * Never blocks. A lookup in a module that has not been read returns
  * SYM_PENDING with the "module+0x1234" text and asks the resolver worker for
@@ -80,11 +83,11 @@
  * as that struct.
  *
  * One instance lives for the GUI's lifetime and is shared by every session, so
- * a module seen again (same UUID) is not read again; ids and strings stay
+ * a module seen again (same id) is not read again; ids and strings stay
  * valid across a session clear (and a trim). Memory: ids, module records and interned
  * strings are kept until destroy (strings are deduplicated, so rebuilds of the
  * same app add little); tables, the bulk, are dropped by trim for modules no
- * live session uses. Everything lives in arenas (plan 2, 4.3).
+ * live session uses. Everything lives in arenas.
  *
  * The structs below are in-process only, never written to the socket or to a
  * file, so they have no fixed layout (they hold pointers). */
@@ -108,33 +111,42 @@ typedef enum {
 
 /* ------------------------------------------------------------ registering */
 
-/* SymModuleDescFlags */
-#define SYM_DESC_UUID_KNOWN   0x0001u /* uuid is valid (EventModule MODULE_UUID_KNOWN) */
+/* SymModuleDescFlags. 0x0001 was SYM_DESC_UUID_KNOWN; an id is now known when
+ * id_kind is not MODULE_ID_NONE. */
 #define SYM_DESC_SHARED_CACHE 0x0002u /* the whole dyld shared cache: base is the
-                                         cache's first mapping, uuid the cache's */
+                                         cache's first mapping, id the cache's UUID */
 
 /* One image (or the shared cache) as the event stream gives it (EventModule,
- * plan 4.6). All pointers are only read during the call.
+ * events.h). All pointers are only read during the call.
  *
- * Keys. With a UUID: the UUID (a cache UUID and an image UUID never match each
- * other). Path only: (path, epoch). The session passes a number unique to the
+ * Identity. id, id_len and id_kind follow base/module_id.h, copied from
+ * EventModule: MODULE_ID_MACHO_UUID (LC_UUID) on macOS, MODULE_ID_PE
+ * (TimeDateStamp, SizeOfImage) on Windows. An unknown kind, or a length that
+ * does not fit the kind, counts as no id. The kind also picks the image format
+ * that reads the module (image_format.h); without an id the file's first
+ * bytes do.
+ *
+ * Keys. With an id: (kind, id) (a cache UUID and an image UUID never match
+ * each other). Path only: (path, epoch). The session passes a number unique to the
  * capture as epoch, so a path-only module is shared within one capture but
  * read again in the next, and a rebuilt file is never answered from an older
- * build's tables. The UUID found on a path-only module's first read is
+ * build's tables. The id found on a path-only module's first read is
  * pinned: every later read of it (after a search-path change or a trim) checks
- * the file's UUID and, on a mismatch, does not read it, sets
- * SYM_MODULE_FILE_CHANGED; its source is then a dSYM matching the pinned
- * UUID if one is found, else SYM_SOURCE_NONE.
+ * the file's id and, on a mismatch, does not read it, sets
+ * SYM_MODULE_FILE_CHANGED; its source is then debug information (a dSYM)
+ * matching the pinned id if one is found, else SYM_SOURCE_NONE.
  *
- * Neither UUID nor path: a new id every time, never read, state
+ * Neither id nor path: a new id every time, never read, state
  * SYM_STATE_DONE, source SYM_SOURCE_NONE (every lookup SYM_NO_FUNC). */
 typedef struct {
     const char *path;     /* not NUL-terminated; path_len bytes */
     uint32_t    path_len; /* 0 when unknown */
     uint32_t    flags;    /* SymModuleDescFlags */
-    uint8_t     uuid[16];
+    uint8_t     id[MODULE_ID_MAX]; /* id_len bytes used */
+    uint32_t    id_kind;  /* MODULE_ID_*; MODULE_ID_NONE when unknown */
+    uint32_t    id_len;   /* 0..MODULE_ID_MAX */
     uint64_t    size;     /* bytes mapped from the header; 0 = unknown */
-    uint32_t    epoch;    /* used only when the UUID is unknown */
+    uint32_t    epoch;    /* used only when the id is unknown */
     uint32_t    reserved;
 } SymModuleDesc;
 
@@ -250,7 +262,7 @@ typedef struct {
     uint64_t  size;     /* 0 = unknown */
 } SymRange;
 
-/* leaf_state's answer (plan 5.4.1): where the caller of a sampled pc is. */
+/* leaf_state's answer: where the caller of a sampled pc is. */
 typedef enum {
     SYM_LEAF_UNKNOWN = 0, /* no rule for this address: keep the stack as walked */
     SYM_LEAF_FRAME   = 1, /* the function's frame record is set: the walk's
@@ -269,23 +281,24 @@ typedef enum {
     SYM_STATE_DONE    = 3  /* tables published (possibly empty, see source) */
 } SymModuleState;
 
-/* Where a module's names come from (plan 3.5 first bullet, T4k). */
+/* Where a module's names come from. */
 typedef enum {
     SYM_SOURCE_NONE            = 0, /* nothing usable: only module+offset */
     SYM_SOURCE_FUNCTION_STARTS = 1, /* stripped: boundaries, names synthetic */
     SYM_SOURCE_SYMBOL_TABLE    = 2, /* the binary's own symbol table */
     SYM_SOURCE_SHARED_CACHE    = 3, /* the shared cache's symbols and local symbols */
-    SYM_SOURCE_DSYM            = 4  /* a matching dSYM: names, lines, inlining */
+    SYM_SOURCE_DSYM            = 4, /* a matching dSYM: names, lines, inlining */
+    SYM_SOURCE_PDB             = 5  /* a matching PDB (GUID and age): names, lines, inlining */
 } SymSource;
 
 /* SymModuleFlags */
 #define SYM_MODULE_SYSTEM       0x0001u /* a system library: in the shared cache, or
-                                           under /System or /usr/lib (plan 3.4) */
+                                           under /System or /usr/lib */
 #define SYM_MODULE_SHARED_CACHE 0x0002u /* an image inside the dyld shared cache */
 #define SYM_MODULE_HAS_LINES    0x0004u /* line information present */
 #define SYM_MODULE_HAS_INLINE   0x0008u /* inlined-call information present */
-#define SYM_MODULE_UUID_KNOWN   0x0010u
-#define SYM_MODULE_FILE_CHANGED 0x0020u /* file at path has another UUID than the one
+#define SYM_MODULE_ID_KNOWN     0x0010u /* id_kind is not MODULE_ID_NONE */
+#define SYM_MODULE_FILE_CHANGED 0x0020u /* file at path has another id than the one
                                            registered, or than the one pinned on a
                                            path-only module's first read (rebuilt
                                            since), so the file was not read; a
@@ -294,7 +307,7 @@ typedef enum {
 
 typedef struct {
     const char *name;       /* display name: basename of path, else the first 8
-                               hex digits of the UUID, else "?"; may change once
+                               hex digits of the id, else "?"; may change once
                                the worker learns the path (generation advances) */
     const char *path;       /* "" when unknown */
     const char *debug_path; /* dSYM file used, or "" */
@@ -305,7 +318,9 @@ typedef struct {
     uint32_t    path_len;
     uint32_t    debug_path_len;
     uint32_t    error_len;
-    uint8_t     uuid[16];
+    uint8_t     id[MODULE_ID_MAX]; /* as registered (a pinned id is the worker's) */
+    uint32_t    id_kind;    /* MODULE_ID_*; MODULE_ID_NONE when unknown */
+    uint32_t    id_len;
     uint64_t    size;       /* as registered (or from the cache); 0 = unknown */
     SymModule   container;  /* the cache region an image was found in, or 0 */
     uint32_t    state;      /* SymModuleState */
@@ -326,7 +341,7 @@ typedef void (*SymNotifyFn)(void *user);
 
 typedef struct {
     /* Register an image or a shared cache, or find the one already registered
-     * under the same key (see SymModuleDesc). A known path given for a UUID
+     * under the same key (see SymModuleDesc). A known path given for an id
      * first registered without one is recorded. Does not start a read: the
      * first lookup does. Returns 0 only when out of memory. */
     SymModule (*add_module)(Symbols *s, const SymModuleDesc *desc);
@@ -373,17 +388,17 @@ typedef struct {
      * sessions, processes and builds never mix. Same threads and queueing rules
      * as lookup.
      *
-     * Folding a leaf stub (plan 3.4): key it as (out->module, out->start), the
+     * Folding a leaf stub: key it as (out->module, out->start), the
      * target function's own row. On anything but SYM_RESOLVED the stub keeps
      * its own identity (module, func_start) and its "DYLD-STUB$$<symbol>"
      * name; rows are never merged by name. The answer may change when the
      * generation advances (a needed image gets read), and callers rebuild on
      * that as for lookup.
      *
-     * Cost: each call scans the list. Callers (T2f) cache answers per
+     * Cost: each call scans the list. Callers cache answers per
      * (process, module-map version, stub image and func_start) and drop the
      * cache when the generation advances, rather than call this per sample.
-     * The resolver (T3f) may read each image's LC_ID_DYLIB and file type
+     * The resolver may read each image's LC_ID_DYLIB and file type
      * ahead of its full tables, since matching needs only those. */
     SymStatus (*resolve_import)(Symbols *s, const SymModule *images, uint32_t image_count,
                                 SymModule from, uint32_t kind, const char *library,
@@ -412,7 +427,7 @@ typedef struct {
      * them against modules' UUIDs, reading only modules that gain a dSYM; the
      * others keep their tables. A re-read module answers from its current
      * tables until the new ones are published. 1 if added, 0 if already
-     * present or out of memory. There is no getter: the caller (T4k) keeps and
+     * present or out of memory. There is no getter: the caller keeps and
      * persists its own list. */
     int (*add_search_path)(Symbols *s, const char *path);
 
@@ -436,8 +451,8 @@ typedef struct {
     void (*destroy)(Symbols *s);
 
     /* Whether the caller of a leaf (a sampled pc, not a return address) at
-     * module + offset is only in the link register (plan 5.4.1,
-     * docs/research/leaf-unwind.md). *state is a SymLeafState, set in every
+     * module + offset is only in the link register
+     * (docs/research/leaf-unwind.md). *state is a SymLeafState, set in every
      * case (SYM_LEAF_UNKNOWN unless SYM_RESOLVED). Built from the image's own
      * unwind information and code when the module is read, so it answers
      * from memory like lookup: same threads, status and queueing rules
@@ -451,7 +466,7 @@ typedef struct {
 } SymbolsOps;
 
 /* Every implementation's state starts with this. Callers use s->ops->fn(s, ...).
- * Tests (T2f) provide a fake one over a synthetic module table. */
+ * Tests provide a fake one over a synthetic module table. */
 struct Symbols {
     const SymbolsOps *ops;
 };

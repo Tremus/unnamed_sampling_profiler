@@ -5,10 +5,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "base/os_proc.h"
+#include "base/os_user.h"
 #include "capture/events.h"
 
-/* One capture backend per platform, plus a synthetic one for tests (plan 4.2,
- * 4.6). The helper drives it from a single thread: every call below is made
+/* One capture backend per platform, plus a synthetic one for tests. The helper drives it from a single thread: every call below is made
  * from the same thread and none is reentrant. Nothing here names a platform
  * type; a backend keeps its own state behind Backend.
  *
@@ -34,27 +35,42 @@ typedef enum {
     BACKEND_ERR_UNSUPPORTED = -8  /* OS version not checked against, or feature missing */
 } BackendStatus;
 
-#define RATE_HZ_MIN     10u    /* a decision of plan 4.6, not in 3.2 */
+#define RATE_HZ_MIN     10u    /* below this the stream is too sparse to be useful */
 #define RATE_HZ_MAX     10000u
 #define RATE_HZ_DEFAULT 1000u
 
+/* user: the connection's user (ipc_peer_is_user), owned by the caller and
+ * valid until the backend is destroyed (it is used for as long as the capture
+ * runs: the belongs check of followed children, the attach target's re-check).
+ * Never from the GUI's command. The helper sets it for launch and attach.
+ * Backends that do not need it (fake, macOS, which takes LaunchSpec.user)
+ * ignore it, so a {rate, flags} initialiser stays valid there. The Windows
+ * backend needs it in both modes: NULL is BACKEND_ERR_PERMISSION. */
 typedef struct {
-    uint32_t rate_hz; /* RATE_HZ_MIN..RATE_HZ_MAX */
-    uint32_t flags;   /* CaptureFlags (events.h); other bits: BACKEND_ERR_INVALID */
+    uint32_t      rate_hz; /* RATE_HZ_MIN..RATE_HZ_MAX */
+    uint32_t      flags;   /* CaptureFlags (events.h); other bits: BACKEND_ERR_INVALID */
+    const OsUser *user;    /* see above; NULL where the backend ignores it */
 } CaptureConfig;
 
-/* What to launch. All strings are owned by the caller and only read during
- * the call. The target runs as uid/gid, never as root: the backend drops to
- * that identity (groups included) before it changes directory or executes,
- * so every file access is checked as the user. uid and gid come from the
- * helper's knowledge of the invoking user, never from the GUI's command. */
+/* What to launch. All strings and user are owned by the caller and only read
+ * during the call. The target runs as user, never as root or elevated, and
+ * user comes from the connection (ipc_peer_is_user), never from the GUI's
+ * command.
+ *   POSIX: the backend drops to the user's uid, gid and groups before it
+ *     changes directory or executes, so every file access is checked as the
+ *     user. uid or gid 0 is BACKEND_ERR_PERMISSION.
+ *   Windows: the target is created with the GUI's process
+ *     (os_user_process) as its parent, so it takes the GUI's token; its
+ *     environment block is the GUI token's (CreateEnvironmentBlock) with envp
+ *     merged over it, its directory cwd. A user without a process handle is
+ *     BACKEND_ERR_PERMISSION. */
 typedef struct {
     const char        *path; /* executable */
     const char *const *argv; /* NULL-terminated, argv[0] included */
-    const char *const *envp; /* NULL-terminated, the target's whole environment */
+    const char *const *envp; /* NULL-terminated; POSIX: the target's whole environment;
+                                Windows: merged over the user's own block */
     const char        *cwd;  /* working directory */
-    uint32_t           uid;  /* nonzero */
-    uint32_t           gid;  /* nonzero */
+    const OsUser      *user; /* not NULL (base/os_user.h) */
 } LaunchSpec;
 
 typedef struct Backend Backend;
@@ -63,14 +79,16 @@ typedef struct {
     const char *name; /* "macos", "fake", ... */
 
     /* Start the target held, enable tracing, then release it, so sampling
-     * starts before its first instruction (plan 3.1). On BACKEND_OK *pid is
+     * starts before its first instruction. On BACKEND_OK *pid is
      * the target and EVENT_CAPTURE_STARTED is queued. On failure no process
      * is left running and the system trace state is as before. */
     BackendStatus (*launch)(Backend *b, const CaptureConfig *cfg, const LaunchSpec *spec,
                             uint32_t *pid);
 
     /* Capture an existing process. The helper has already checked that pid
-     * belongs to the invoking user (ipc/protocol.h, "Belongs"). Seeds threads and modules from the process
+     * belongs to the connected user (ipc/protocol.h, "Belongs"); the Windows
+     * backend checks it again on the handle it opens (cfg->user, required
+     * there). Seeds threads and modules from the process
      * when the OS allows (EVENT_THREAD_CREATED, EVENT_MODULE_LOADED with
      * MODULE_AT_START), else sends MESSAGE_NO_INSPECTION and carries on. */
     BackendStatus (*attach)(Backend *b, const CaptureConfig *cfg, uint32_t pid);
@@ -112,45 +130,71 @@ struct Backend {
 };
 
 /* The platform's real backend; NULL with *status set when it cannot be
- * created (BACKEND_ERR_PERMISSION when not root, BACKEND_ERR_UNSUPPORTED on an
+ * created (BACKEND_ERR_PERMISSION when not root or not elevated, BACKEND_ERR_UNSUPPORTED on an
  * OS version it has not been checked against). Defined in src/capture/<os>/.
  * Other backends (the synthetic one) declare their own constructor. */
 Backend *backend_create_native(BackendStatus *status);
 
-/* Does pid belong to uid (ipc/protocol.h, "Belongs")? Its real, effective and
- * saved uids are all uid (nonzero) and it is not set-id tainted. Fails closed:
- * false when anything cannot be read. The helper's HelperConfig.belongs for
- * the native backend. Defined in src/capture/<os>/ (macOS: mac_proc.c). */
-bool backend_native_belongs(uint32_t pid, uint32_t uid);
+/* Does pid belong to user (ipc/protocol.h, "Belongs")? POSIX: its real,
+ * effective and saved uids are all the user's uid (nonzero) and it is not
+ * set-id tainted. Windows: its token's user SID is the user's and its
+ * integrity is not above os_user_integrity(user) (the connected GUI's).
+ * Fails closed: false when anything cannot be read. The helper's
+ * HelperConfig.belongs for the native backend, given the connection's user.
+ * Defined in src/capture/<os>/ (macOS: mac_proc.c). */
+bool backend_native_belongs(uint32_t pid, const OsUser *user);
 
 /* Why the last launch or attach of b, a backend from backend_create_native,
  * failed in the platform's tracing setup: one line naming the failing call
- * and its errno (T5g), or "" when that is not known. buf has cap bytes, cap
+ * and its errno, or "" when that is not known. buf has cap bytes, cap
  * at least 1. Defined in src/capture/<os>/. */
 void backend_native_start_error(const Backend *b, char *buf, size_t cap);
 
-/* `profiler-helper --selfcheck` (root): set up the platform's tracing with the
- * helper itself as the target, print every step and its result, sample briefly,
- * pause, resume, change the rate, tear down and check the system trace state
- * is released; then the same through the backend interface. Prints to stdout.
- * Returns 0 when every check passed, 3 when another tool holds the trace
- * session, 4 when the session was taken during the check (then left alone, not
- * restored), 1 otherwise. Defined in src/capture/<os>/ (macOS only so far). */
+/* The target b (from backend_create_native) just launched, pid, as an OsProc
+ * the helper owns: a process handle of its own with SYNCHRONIZE,
+ * PROCESS_TERMINATE and PROCESS_QUERY_LIMITED_INFORMATION, valid after b is
+ * destroyed (HelperConfig.target_proc). False,
+ * with *out zeroed, when pid is not b's launched target. Windows only
+ * (src/capture/windows/windows_backend.c); POSIX helpers adopt the child. */
+bool backend_native_target_proc(Backend *b, uint32_t pid, OsProc *out);
+
+/* `profiler-helper --selfcheck` (root, or elevated on Windows): set up the
+ * platform's tracing with the helper itself as the target, print every step
+ * and its result, sample briefly, pause, resume, change the rate, tear down
+ * and check the system trace state is released; then the same through the
+ * backend interface. Prints to stdout. Returns 0 when every check passed, 3
+ * when another tool holds the trace session, 4 when the session was taken
+ * during the check (then left alone, not restored; on Windows the session is
+ * already gone and only the machine-wide profile interval, ours, is put
+ * back), 1 otherwise. Defined in
+ * src/capture/<os>/ (macos/selfcheck.c, windows/selfcheck_win.c). */
 int backend_native_selfcheck(void);
 
-/* `profiler-helper --selftest` (root; T5c, plan 5.3 "Private interfaces"): the
- * compatibility check of src/capture/selftest.h against the real backend:
- * launches a built-in workload of known shape as uid/gid (the invoking user,
- * never 0), captures it and prints PASS, FAIL or SKIP per claim of plan 5.1
- * with the OS version; then attaches to a process that refuses debuggers.
- * Returns 0 when no claim failed, 1 when one did, 2 when not root, 3 when
- * another tool holds the trace session. Defined in src/capture/<os>/ (macOS
- * only so far). */
-int backend_native_selftest(uint32_t uid, uint32_t gid);
+/* The Windows selfcheck's burner child: `profiler-helper --selfcheck-burn
+ * <ms>` keeps one thread on the CPU for ms and exits 0 (the backend part of
+ * the selfcheck attaches to it, so its target is not the process consuming
+ * the trace). `--selfcheck-burn <ms> <parent pid>`: it also exits (1) when
+ * the selfcheck, parent_pid, is gone. Windows only
+ * (src/capture/windows/selfcheck_win.c). */
+int backend_native_selfcheck_burn(uint32_t ms, uint32_t parent_pid);
+
+
+
+/* `profiler-helper --selftest` (root, or elevated on Windows): the compatibility check of src/capture/selftest.h
+ * against the real backend: launches a built-in workload of known shape as
+ * user (the invoking user, never root or elevated), captures it and prints
+ * PASS, FAIL or SKIP per claim (selftest.h) with the OS version; then attaches
+ * to a running workload (macOS: one that refuses debuggers). On Windows user
+ * is only compared with the launch parent, an unelevated explorer.exe of the
+ * same account. Returns 0 when no claim failed, 1 when one
+ * did, 2 when not root or not elevated, 3 when another tool holds the trace
+ * session. Defined in src/capture/<os>/ (macos/selftest_macos.c,
+ * windows/selftest_windows.c). */
+int backend_native_selftest(const OsUser *user);
 
 /* The selftest's workload: `profiler-helper --selftest-workload <mode> <ms>`,
- * argv being mode and ms. Runs as the user (refuses root), never returns on
- * success. Defined beside backend_native_selftest. */
+ * argv being mode and ms. Runs as the user (refuses root, and elevation on
+ * Windows), never returns on success. Defined beside backend_native_selftest. */
 int backend_native_selftest_workload(int argc, char **argv);
 
 #endif

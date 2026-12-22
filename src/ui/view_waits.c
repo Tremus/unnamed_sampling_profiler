@@ -1,4 +1,4 @@
-/* Waits view (plan 3.3, 4.7, 4.9): the wait stacks of the current range ranked
+/* Waits view: the wait stacks of the current range ranked
  * by total time waited, with the count of waits and who ended them. A row opens
  * to its wakers (thread, count, time), then the waits ended by an interrupt
  * handler (no thread blamed), those with no wake-up found, and those of unknown

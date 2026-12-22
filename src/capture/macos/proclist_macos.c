@@ -1,4 +1,4 @@
-/* The attach picker's process list on macOS (plan 3.1). libproc only; no root,
+/* The attach picker's process list on macOS. libproc only; no root,
  * no task ports. */
 #include <libproc.h>
 #include <stdio.h>

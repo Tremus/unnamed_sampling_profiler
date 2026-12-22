@@ -1,4 +1,4 @@
-/* T3c: dSYM lookup and inlined functions. Resolves every instruction address
+/* DSYM lookup and inlined functions. Resolves every instruction address
  * of an -O2 -g build of the spike target (DWARF 5 and DWARF 4) and compares
  * names, files, lines and inlined frames with `atos -i -o`; checks that a dSYM
  * from another build is refused; feeds damaged copies of the DWARF file to the

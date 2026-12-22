@@ -1,4 +1,4 @@
-/* prof-symcheck against `atos` for every function in spike_target (T3v):
+/* prof-symcheck against `atos` for every function in spike_target:
  * the resolver and atos must print the same text for each function's first
  * address and an address a few bytes in. macOS only (atos, nm). */
 #include <stdio.h>

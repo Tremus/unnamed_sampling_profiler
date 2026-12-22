@@ -1,4 +1,4 @@
-/* Time-aware module map (plan 4.7, 5.4.5). Ingest thread only.
+/* Time-aware module map. Ingest thread only.
  *
  * The truth is Session.modules: one SessionModule per mapping, with
  * [load_ns, unload_ns). The only private state is a small direct-mapped cache
@@ -82,9 +82,10 @@ uint32_t session_module_loaded(Session *s, uint32_t process, const EventModule *
     memset(&d, 0, sizeof d);
     d.path = ev->path;
     d.path_len = ev->path_len;
-    if (ev->flags & MODULE_UUID_KNOWN) {
-        d.flags |= SYM_DESC_UUID_KNOWN;
-        memcpy(d.uuid, ev->uuid, sizeof d.uuid);
+    if (module_id_valid(ev->id_kind, ev->id_len)) {
+        d.id_kind = ev->id_kind;
+        d.id_len = ev->id_len;
+        memcpy(d.id, ev->id, ev->id_len);
     }
     if (ev->flags & MODULE_SHARED_CACHE)
         d.flags |= SYM_DESC_SHARED_CACHE;

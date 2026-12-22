@@ -1,4 +1,4 @@
-/* Platform independent part of the process list (plan 3.1): the sort and the
+/* Platform independent part of the process list: the sort and the
  * fixed synthetic list. proclist_read is in src/capture/<os>/. */
 #include <ctype.h>
 #include <stdlib.h>

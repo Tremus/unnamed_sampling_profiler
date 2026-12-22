@@ -4,9 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The platform-neutral event stream (plan 4.2, 4.6). Every capture backend
+#include "base/module_id.h"
+
+/* The platform-neutral event stream. Every capture backend
  * produces these records and nothing else; the helper forwards them to the GUI
- * byte for byte over the socket (src/ipc/protocol.h).
+ * byte for byte over the connection (src/ipc/protocol.h).
  *
  * Framing. A stream is a sequence of records. Each record starts with a
  * RecordHeader whose size is the whole record in bytes, header included,
@@ -55,7 +57,7 @@ typedef struct {
  * helper-to-GUI records and 0x0200-0x02ff GUI-to-helper commands
  * (src/ipc/protocol.h). Values are part of the protocol; never renumber. */
 typedef enum {
-    /* plan 4.2 events */
+    /* capture events */
     EVENT_SAMPLE           = 0x0001,
     EVENT_CONTEXT_SWITCH   = 0x0002,
     EVENT_WAKEUP           = 0x0003,
@@ -87,7 +89,7 @@ typedef enum {
 /* SampleFlags */
 #define SAMPLE_TRUNCATED    0x0001u /* the stack was deeper than the frames given */
 #define SAMPLE_WAIT_UNKNOWN 0x0002u /* SAMPLE_WAIT whose duration is meaningless
-                                       (a new thread's first wait, plan 5.4.2);
+                                       (a new thread's first wait: its duration is about the uptime);
                                        wait_ns is 0 */
 
 /* frames[0] is the sampled PC (the leaf), then return addresses outward.
@@ -95,7 +97,7 @@ typedef enum {
  * drops the null that ends a frame-pointer walk. lr is the link register at the
  * sample (0 when the platform does not supply it); it is never in frames[],
  * because it is a real caller only when the leaf has not set up its frame yet
- * (plan 5.4.1). The unwinder decides whether to splice it in. */
+ * The unwinder decides whether to splice it in. */
 typedef struct {
     RecordHeader h;
     uint64_t time_ns;
@@ -134,10 +136,10 @@ typedef struct {
 /* WakeupFlags */
 #define WAKEUP_IN_INTERRUPT 0x0001u /* made by an interrupt handler: waker_tid is
                                        only the thread that was interrupted and
-                                       must not be blamed (plan 5.4.7) */
+                                       must not be blamed */
 
 /* Forwarded when the woken thread belongs to the target. The waker may be in
- * any process (plan 3.2): its tid and pid are sent whenever the backend knows
+ * any process: its tid and pid are sent whenever the backend knows
  * them, 0 only when unknown. A waker outside the target gets no lifecycle or
  * name events; the GUI shows its pid and tid and looks up the process name
  * itself. */
@@ -218,18 +220,25 @@ typedef struct {
 
 /* ------------------------------------------------------------- modules */
 
-/* ModuleFlags */
-#define MODULE_UUID_KNOWN 0x0001u
+/* ModuleFlags. 0x0001 was MODULE_UUID_KNOWN in protocol version 1; it is
+ * never set now (an id is known when id_kind is not MODULE_ID_NONE) and a
+ * reader ignores it. */
 #define MODULE_AT_START   0x0002u /* already mapped when the capture began;
                                      time_ns is the capture start */
 #define MODULE_SHARED_CACHE 0x0004u /* this event is the whole dyld shared-cache
-                                       region, sent once per process; uuid is
-                                       the cache's UUID, base its first mapping */
+                                       region, sent once per process; id is
+                                       the cache's UUID (MODULE_ID_MACHO_UUID),
+                                       base its first mapping */
 
 /* Used for EVENT_MODULE_LOADED and EVENT_MODULE_UNLOADED. The time matters:
  * module maps are time-aware, because an address range can be reused by a
- * later module (plan 5.4.5). path may be empty when only the UUID is known; an
- * unload may also leave out the UUID and path and give only base.
+ * later module. path may be empty when only the id is known; an
+ * unload may also leave out the id and path and give only base.
+ *
+ * Identity. id, id_len and id_kind follow base/module_id.h: the macOS backend
+ * sends MODULE_ID_MACHO_UUID (LC_UUID), the Windows backend MODULE_ID_PE
+ * (TimeDateStamp and SizeOfImage from the image event). The GUI treats an
+ * unknown kind or a length that does not fit the kind as no id.
  *
  * Order. The loads of one process are sent in dyld's state.loaded order, with
  * dyld's own image(s) outside it; the main executable is not guaranteed first
@@ -240,11 +249,12 @@ typedef struct {
     uint64_t time_ns;
     uint64_t base;      /* load address of the image header */
     uint64_t size;      /* bytes mapped from base; 0 when unknown */
-    uint8_t  uuid[16];
+    uint8_t  id[MODULE_ID_MAX]; /* id_len bytes used, the rest zero */
+    uint32_t id_kind;   /* MODULE_ID_* (base/module_id.h); MODULE_ID_NONE when unknown */
+    uint32_t id_len;    /* 0..MODULE_ID_MAX; 0 with MODULE_ID_NONE */
     uint32_t pid;
     uint32_t flags;     /* ModuleFlags */
     uint32_t path_len;  /* 0..PATH_LEN_MAX */
-    uint32_t reserved;
     char     path[];
 } EventModule;
 
@@ -254,13 +264,19 @@ typedef struct {
 #define LOST_COUNT_KNOWN 0x0001u
 #define LOST_IN_KERNEL   0x0002u /* the kernel's trace buffer overflowed */
 #define LOST_IN_HELPER   0x0004u /* the GUI read too slowly and the helper dropped */
+#define LOST_STACK       0x0008u /* samples dropped because their stack never
+                                    arrived whole (the Windows user-stack hold,
+                                    the ETW decoder); count is samples, cpu is
+                                    UINT32_MAX. Only samples are missing: the
+                                    stream around it is complete, so this is
+                                    not a gap in the thread states */
 
 typedef struct {
     RecordHeader h;
     uint64_t time_ns;   /* when the loss was noticed; events before it may be missing */
     uint64_t count;     /* events lost, when LOST_COUNT_KNOWN */
     uint32_t cpu;       /* UINT32_MAX when not per CPU */
-    uint32_t flags;     /* LostFlags */
+    uint32_t flags;     /* LostFlags: LOST_COUNT_KNOWN plus one of LOST_IN_* or LOST_STACK */
 } EventLost;
 
 /* ------------------------------------------------------ capture control */
@@ -268,8 +284,8 @@ typedef struct {
 /* CaptureFlags: what the GUI asks for (CaptureConfig in backend.h, CmdLaunch
  * and CmdAttach in ipc/protocol.h). Any other bit is refused with
  * BACKEND_ERR_INVALID. */
-#define CAPTURE_WAIT_STACKS     0x0001u /* take wait stacks (plan 3.2) */
-#define CAPTURE_FOLLOW_CHILDREN 0x0002u /* follow processes the target spawns (plan 3.1) */
+#define CAPTURE_WAIT_STACKS     0x0001u /* take wait stacks */
+#define CAPTURE_FOLLOW_CHILDREN 0x0002u /* follow processes the target spawns */
 #define CAPTURE_FLAGS_ALL       (CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN)
 
 /* How the capture began; set by the backend, never by the GUI. */
@@ -308,7 +324,7 @@ typedef enum {
     STOP_REQUESTED     = 1, /* stop command, or the GUI went away */
     STOP_TARGET_EXITED = 2, /* the target and all followed children exited */
     STOP_TAKEN         = 3, /* another tool took the system trace session */
-    STOP_NO_SPACE      = 4, /* address space ran out (plan 4.3) */
+    STOP_NO_SPACE      = 4, /* address space ran out */
     STOP_ERROR         = 5, /* see the EVENT_MESSAGE sent before */
     STOP_SETID         = 6  /* the target became set-id (MESSAGE_SETID_EXCLUDED) */
 } StopReason;
@@ -333,7 +349,7 @@ typedef enum {
     MESSAGE_SESSION_IN_USE = 1, /* another tool held the trace session when starting */
     MESSAGE_SESSION_TAKEN  = 2, /* another tool took the session during the capture */
     MESSAGE_NO_INSPECTION  = 3, /* the target refuses inspection: no thread or module list
-                                   at start, both come only from the stream (plan 5.4.4) */
+                                   at start, both come only from the stream */
     MESSAGE_RESTORE_FAILED = 4, /* the previous trace settings could not be restored */
     MESSAGE_SETID_EXCLUDED = 5  /* a process became set-id (its real, effective and saved
                                    uid are not all the user's, or it is set-id tainted);
@@ -366,7 +382,8 @@ EVENTS_STATIC_ASSERT(process_exec,    offsetof(EventProcessExec, path) == 24);
 EVENTS_STATIC_ASSERT(process_exited,  sizeof(EventProcessExited) == 32);
 EVENTS_STATIC_ASSERT(thread_created,  sizeof(EventThreadCreated) == 32);
 EVENTS_STATIC_ASSERT(thread_named,    offsetof(EventThreadNamed, name) == 32);
-EVENTS_STATIC_ASSERT(module,          offsetof(EventModule, path) == 64);
+EVENTS_STATIC_ASSERT(module_id,       offsetof(EventModule, id) == 32 && offsetof(EventModule, id_kind) == 52);
+EVENTS_STATIC_ASSERT(module,          offsetof(EventModule, path) == 72 && sizeof(EventModule) == 72);
 EVENTS_STATIC_ASSERT(lost,            sizeof(EventLost) == 32);
 EVENTS_STATIC_ASSERT(capture_started, sizeof(EventCaptureStarted) == 40);
 EVENTS_STATIC_ASSERT(capture_state,   sizeof(EventCaptureState) == 24);

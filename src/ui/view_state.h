@@ -6,7 +6,7 @@
 
 #include "session/session.h"
 
-/* The state every view reads and may change: the current query (plan 4.7), the
+/* The state every view reads and may change: the current query, the
  * selected function and follow or frozen. Change it only through the view_*
  * functions below, which keep the generation counters right; read the fields
  * freely. The query's lists point into storage the state owns and stay valid

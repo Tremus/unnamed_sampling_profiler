@@ -1,15 +1,10 @@
-#define _DEFAULT_SOURCE
-#define _DARWIN_C_SOURCE
 #include "symbols/dsym.h"
 
-#include <dirent.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
+#include "base/os_file.h"
 #include "symbols/dwarf_line.h"
 
 #define NONE UINT32_MAX
@@ -1059,19 +1054,14 @@ int dsym_lookup(const Dsym *d, uint64_t offset, DsymFrame *out, int cap)
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
-static bool pread_all(int fd, void *buf, size_t n, uint64_t off)
+static bool pread_all(OsFile f, void *buf, size_t n, uint64_t off)
 {
-    uint8_t *p = buf;
-    while (n) {
-        ssize_t r = pread(fd, p, n, (off_t)off);
-        if (r <= 0) return false;
-        p += r; n -= (size_t)r; off += (uint64_t)r;
-    }
-    return true;
+    size_t got = 0;
+    return os_file_read_at(f, buf, n, off, &got) == OS_OK && got == n;
 }
 
 /* UUID of the 64-bit Mach-O at off. 1 found, 0 none, -1 not Mach-O or damaged. */
-static int slice_uuid(int fd, uint64_t off, uint8_t out[16])
+static int slice_uuid(OsFile fd, uint64_t off, uint8_t out[16])
 {
     uint8_t h[32];
     if (!pread_all(fd, h, sizeof h, off) || le32(h) != MH_MAGIC64) return -1;
@@ -1097,8 +1087,8 @@ static int slice_uuid(int fd, uint64_t off, uint8_t out[16])
  * given); first receives the first UUID found. */
 static DsymError file_uuids(const char *path, const uint8_t *want, uint8_t first[16], bool *match)
 {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return DSYM_ERR_IO;
+    OsFile fd = OS_FILE_INIT;
+    if (os_file_open_read(path, 0, &fd) != OS_OK) return DSYM_ERR_IO;
     DsymError err = DSYM_ERR_FORMAT;
     uint8_t hdr[8], u[16];
     bool got = false;
@@ -1125,15 +1115,15 @@ static DsymError file_uuids(const char *path, const uint8_t *want, uint8_t first
             if (want && memcmp(u, want, 16) == 0) *match = true;
         }
     }
-    close(fd);
+    os_file_close(&fd);
     if (got) err = DSYM_OK;
     return err;
 }
 
 int dsym_file_uuids(const char *path, uint8_t (*out)[16], int cap)
 {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
+    OsFile fd = OS_FILE_INIT;
+    if (os_file_open_read(path, 0, &fd) != OS_OK) return 0;
     int n = 0;
     uint8_t hdr[8], u[16];
     if (pread_all(fd, hdr, 8, 0)) {
@@ -1151,7 +1141,7 @@ int dsym_file_uuids(const char *path, uint8_t (*out)[16], int cap)
             memcpy(out[n++], u, 16);
         }
     }
-    close(fd);
+    os_file_close(&fd);
     return n;
 }
 
@@ -1163,8 +1153,8 @@ DsymError dsym_file_uuid(const char *path, uint8_t uuid[16])
 
 static bool is_regular(const char *path)
 {
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    OsFileInfo info;
+    return os_stat(path, true, &info) == OS_OK && info.kind == OS_KIND_FILE;
 }
 
 /* Look in <bundle>/Contents/Resources/DWARF. 1 found (out set). *other is set
@@ -1186,13 +1176,13 @@ static int check_bundle(const char *bundle, const char *base, const uint8_t uuid
             *other = true;
         }
     }
-    DIR *dp = opendir(dir);
-    if (!dp) return 0;
-    struct dirent *de;
+    OsDir *dp = NULL;
+    if (os_dir_open(dir, &dp) != OS_OK) return 0;
+    const char *name;
     int seen = 0, found = 0;
-    while (!found && seen < 64 && (de = readdir(dp)) != NULL) {
-        if (de->d_name[0] == '.' || (base && strcmp(de->d_name, base) == 0)) continue;
-        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >= (int)sizeof path || !is_regular(path)) continue;
+    while (!found && seen < 64 && (name = os_dir_next(dp, NULL)) != NULL) {
+        if (name[0] == '.' || (base && strcmp(name, base) == 0)) continue;
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path || !is_regular(path)) continue;
         seen++;
         if (file_uuids(path, uuid, first, &match) != DSYM_OK) continue;
         if (match) {
@@ -1201,7 +1191,7 @@ static int check_bundle(const char *bundle, const char *base, const uint8_t uuid
             *other = true;
         }
     }
-    closedir(dp);
+    os_dir_close(&dp);
     return found;
 }
 
@@ -1260,19 +1250,19 @@ DsymError dsym_find(const char *binary_path, const uint8_t uuid[16],
         if (*base && snprintf(bundle, sizeof bundle, "%s/%s.dSYM", trimmed, base) < (int)sizeof bundle &&
             check_bundle(bundle, base, uuid, out, out_cap, &other))
             return DSYM_OK;
-        DIR *dp = opendir(trimmed);
-        if (!dp) continue;
-        struct dirent *de;
+        OsDir *dp = NULL;
+        if (os_dir_open(trimmed, &dp) != OS_OK) continue;
+        const char *name;
         int entries = 0;
         bool found = false;
-        while (!found && entries < 65536 && (de = readdir(dp)) != NULL) {
+        while (!found && entries < 65536 && (name = os_dir_next(dp, NULL)) != NULL) {
             entries++;
-            if (!has_suffix(de->d_name, ".dSYM")) continue;
-            if (snprintf(bundle, sizeof bundle, "%s/%s", trimmed, de->d_name) >= (int)sizeof bundle) continue;
+            if (!has_suffix(name, ".dSYM")) continue;
+            if (snprintf(bundle, sizeof bundle, "%s/%s", trimmed, name) >= (int)sizeof bundle) continue;
             /* inside a scanned bundle the DWARF file is named like the binary, whatever the bundle */
             if (check_bundle(bundle, base, uuid, out, out_cap, &other)) found = true;
         }
-        closedir(dp);
+        os_dir_close(&dp);
         if (found) return DSYM_OK;
     }
     return other ? DSYM_ERR_MISMATCH : DSYM_ERR_NOT_FOUND;

@@ -1,4 +1,4 @@
-/* T3b: DWARF line tables. Compares the table parsed from the dSYM of
+/* DWARF line tables. Compares the table parsed from the dSYM of
  * spike_target with `dwarfdump --debug-line`, parses a hand-built DWARF 4
  * unit, and feeds damaged copies of the real section to the parser (it must
  * neither crash nor read out of bounds; run under ASan to see the latter).
@@ -15,6 +15,7 @@
 
 static int failures;
 
+#ifdef SPIKE_TARGET_PATH /* macOS only: needs dwarfdump (popen) */
 static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
 
@@ -136,6 +137,7 @@ static void compare_with_dwarfdump(const char *dwarf_file, const DwarfLineTable 
     printf("dwarf_line: %zu rows compared with dwarfdump\n", n);
     free(refs);
 }
+#endif
 
 /* ------------------------------------------------------------- tests */
 

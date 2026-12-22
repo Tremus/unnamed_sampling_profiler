@@ -3,10 +3,10 @@
 
 #include "session/session.h"
 
-/* Ingest (plan 4.7, T2a): turns the event stream into the session store.
+/* Ingest: turns the event stream into the session store.
  * The public entry points are in session.h (session_init, session_release,
  * session_ingest, session_publish); this header holds the ingest-private
- * state, which session_clear (T2c) must reach, and the helper it calls.
+ * state, which session_clear must reach, and the helper it calls.
  * Ingest thread only. */
 
 /* Open-addressing map from a nonzero 64-bit key to a uint32_t. Arrays come
@@ -51,7 +51,7 @@ struct SessionIngest {
                                 before it counts from it, so a gap is never a wait */
 };
 
-/* Reset what ingest keeps about the data arena, for session_clear (T2c): every
+/* Reset what ingest keeps about the data arena, for session_clear: every
  * thread's last wake-up, the partial wait block, and every thread's
  * transitions array (seg_init again; the arena is being reset). Each thread's
  * IngestThread.state is kept: clear appends it as the first transition.

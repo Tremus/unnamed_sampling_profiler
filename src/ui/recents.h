@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Launch configurations and the recent list (plan 3.1, 4.9). No CUI types, so
+/* Launch configurations and the recent list. No CUI types, so
  * tests can use it. The list is the user's own settings, not session data. */
 
 #define LAUNCH_EXE_MAX  1024u
@@ -52,7 +52,11 @@ bool recents_save(const RecentList *rl);
  * "..." keeps spaces and takes \" and \\, and a backslash outside quotes takes
  * the next character. Words are written NUL terminated one after another into
  * out; returns the word count, or -1 when out is too small or a quote is left
- * open. */
+ * open. On Windows the rules are CommandLineToArgvW's instead (what
+ * os_argv_to_cmdline writes back): only " quotes, a backslash is literal unless
+ * a quote follows it, "" inside quotes is one quote, no single quotes. A quote
+ * still open at the end is an error (-1) there too, where CommandLineToArgvW
+ * would quote to the end. */
 int launch_split_args(const char *line, char *out, size_t cap);
 
 /* The helper changes directory and then execs the path as given, with no PATH
@@ -62,6 +66,11 @@ int launch_split_args(const char *line, char *out, size_t cap);
  * A path to an application bundle (*.app, bundle.h) becomes the bundle's own
  * executable, and an empty cwd becomes the directory that holds the bundle. */
 bool launch_resolve_exe(LaunchConfig *cfg, char *err, size_t err_cap);
+
+/* True when path is something the helper can run: POSIX an executable regular
+ * file; Windows a regular file named .exe that holds a PE image. Reads at most
+ * a few bytes. For the recent list's red-entry check. */
+bool launch_exe_ok(const char *path);
 
 /* Builds a CMD_LAUNCH record (malloc; the caller frees) for cfg. argv[0] is
  * the executable path (which must be absolute, see above). environ_in is the GUI's own NULL terminated

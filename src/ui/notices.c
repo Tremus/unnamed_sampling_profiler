@@ -70,12 +70,13 @@ uint32_t notices_collect(const Session *s, const SessionSnapshot *snap, Notice *
     }
 
     /* losses, summed */
-    uint64_t kernel = 0, helper = 0;
-    bool unknown = false, any_kernel = false, any_helper = false;
+    uint64_t kernel = 0, helper = 0, stack = 0;
+    bool unknown = false, any_kernel = false, any_helper = false, any_stack = false;
     for (uint32_t i = 0; i < snap->lost; i++) {
         const SessionLost *l = (const SessionLost *)seg_at(&s->lost, i);
         bool known = (l->flags & LOST_COUNT_KNOWN) != 0;
-        if (l->flags & LOST_IN_HELPER) { any_helper = true; if (known) helper += l->count; else unknown = true; }
+        if (l->flags & LOST_STACK) { any_stack = true; if (known) stack += l->count; }
+        else if (l->flags & LOST_IN_HELPER) { any_helper = true; if (known) helper += l->count; else unknown = true; }
         else { any_kernel = true; if (known) kernel += l->count; else unknown = true; }
     }
     if (any_kernel && (x = add(out, cap, &n, NOTICE_WARNING))) {
@@ -86,6 +87,11 @@ uint32_t notices_collect(const Session *s, const SessionSnapshot *snap, Notice *
     if (any_helper && (x = add(out, cap, &n, NOTICE_WARNING))) {
         if (helper) snprintf(x->text, sizeof x->text, "%llu events dropped: the GUI read too slowly.", (unsigned long long)helper);
         else snprintf(x->text, sizeof x->text, "Events dropped: the GUI read too slowly.");
+    }
+    if (any_stack && (x = add(out, cap, &n, NOTICE_WARNING))) {
+        if (stack) snprintf(x->text, sizeof x->text, "%llu samples dropped: their user stack did not arrive.",
+                            (unsigned long long)stack);
+        else snprintf(x->text, sizeof x->text, "Samples dropped: their user stack did not arrive.");
     }
     return n;
 }

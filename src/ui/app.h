@@ -9,7 +9,7 @@
 
 #include "session/session.h"
 
-/* The application shell (plan 4.9): the session and its feed, the symbols,
+/* The application shell: the session and its feed, the symbols,
  * the live aggregates, the shared view state, and the frame that draws the
  * menu, toolbar, docked panels and status line. Windowed and screenshot runs
  * draw through the same app_frame. */
@@ -17,7 +17,7 @@
 typedef struct {
     bool        fake;        /* start `profiler-helper --fake` and ingest its stream */
     const char *helper_path; /* the profiler-helper binary for --fake (default: next to this executable) */
-    const char *socket_path; /* not fake: the helper's socket (default SOCKET_PATH_FORMAT for this user) */
+    const char *socket_path; /* not fake: the helper's socket (default ipc_default_endpoint for this user) */
     const char *target;      /* --target: executable or .app the Launch form starts with (view_launch_set_target) */
     const char *view;        /* screenshot: show only this view, full window */
     bool        has_at;      /* screenshot: freeze the query's end at `at_s` seconds into the capture */
@@ -28,7 +28,8 @@ typedef struct {
     const char *flame_mode;  /* screenshot only: "chart" starts the flame view in its time-ordered mode (ignored otherwise) */
     const char *attach_filter; /* screenshot: initial text of the attach picker's name filter */
     const char *filter;      /* screenshot: initial filters, "hide-system,collapse-system,inlined,search=<text>" (filter_ids.h) */
-    bool        clear;       /* screenshot: press Clear (plan 4.7 protocol) after the stream ended */
+    bool        clear;       /* screenshot: press Clear after the stream ended */
+    uint32_t    rate_hz;     /* --rate: the rate the first capture asks for (0: RATE_HZ_DEFAULT) */
     uint32_t    captures;    /* screenshot: run this many captures one after the other in one app, each after the
                                 previous one ended (0 and 1: one); later ones run at 500 Hz, so the count differs */
 } AppOptions;
@@ -38,12 +39,12 @@ typedef struct App App;
 /* host is the window's cui_app (woken when data arrives); NULL offscreen.
  * NULL when something cannot be set up (a message is on stderr). */
 App *app_create(const AppOptions *opt, cui_app *host);
-/* Shutdown in the order plan 4.7 gives: workers, ingest thread, session. */
+/* Shutdown in this order: workers, ingest thread, session. */
 void app_destroy(App *a);
 
 /* UI thread: send a command record (CMD_*, seq field set by the caller) to the
  * helper. A CMD_LAUNCH or CMD_ATTACH while the capture has ended (FEED_STOPPED)
- * starts a new capture instead (plan 4.9 "New capture"): at the start of the next
+ * starts a new capture instead: at the start of the next
  * frame the old session, results and feed are shut down in the order of 4.7 and
  * new ones are built, and the command goes to the new feed. In --fake runs the
  * command is dropped and a new synthetic capture starts at the toolbar's rate.

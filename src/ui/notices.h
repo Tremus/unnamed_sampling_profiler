@@ -5,7 +5,7 @@
 
 #include "session/session.h"
 
-/* What the capture controls tell the user (plan 3.2, 5.3): events lost, the
+/* What the capture controls tell the user: events lost, the
  * trace session in use or taken, the target's exit, the capture stopped for
  * memory. Computed each frame from the session's stop reason, messages and
  * lost table (small tables, never the sample store), so nothing is kept

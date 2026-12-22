@@ -1,4 +1,4 @@
-/* Leaf unwind rule (plan 5.4.1, T3e): see unwind.h and
+/* Leaf unwind rule: see unwind.h and
  * docs/research/leaf-unwind.md.
  *
  * Layouts: compact unwind from mach-o/compact_unwind_encoding.h (Apple

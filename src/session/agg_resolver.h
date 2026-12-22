@@ -3,11 +3,11 @@
 
 #include "session/session.h"
 
-/* The AggResolver backed by symbols.h (plan 4.7, 4.8): frames through
+/* The AggResolver backed by symbols.h: frames through
  * SymbolsOps.lookup, leaf stubs folded through resolve_import with the images
  * the sample's process had mapped at the sample's time, is_system through
  * module_info, name_matches through lookup, leaf_caller through leaf_state
- * (plan 5.4.1).
+ * 
  *
  * Stub answers are cached per (process, session_map_version(process, time),
  * stub image, func_start) and the cache is dropped when the symbol generation

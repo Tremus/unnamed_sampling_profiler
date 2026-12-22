@@ -1,4 +1,4 @@
-/* Ingest: the event stream into the session store (plan 4.3, 4.7). Ingest
+/* Ingest: the event stream into the session store. Ingest
  * thread only. session_ingest appends one record's effects, session_publish
  * makes them visible; see session.h for the threading rules.
  *
@@ -727,6 +727,10 @@ bool session_ingest(Session *s, const RecordHeader *rec)
         l->count = e->count;
         l->cpu = e->cpu;
         l->flags = e->flags;
+        /* LOST_STACK: only samples are missing, the stream around them is
+         * whole, so the thread states stay known. */
+        if (e->flags & LOST_STACK)
+            return true;
         return all_unknown(s, g, t);
     }
     default:

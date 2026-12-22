@@ -1,4 +1,4 @@
-/* T5c: the selftest's runs and claims (src/capture/selftest.h) over the
+/* The selftest's runs and claims (src/capture/selftest.h) over the
  * synthetic backend: the plain env passes every claim it can check, and each
  * kind of fault in the stream or the shape makes its claim fail. */
 #define _POSIX_C_SOURCE 200809L
@@ -9,6 +9,9 @@
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
 #include "capture/selftest.h"
+
+/* The fake backend only checks that LaunchSpec.user is set. */
+static const OsUser zero_user;
 
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -80,7 +83,7 @@ static void sp_destroy(Backend *b)
 static const BackendOps sp_ops = { "spoil", sp_launch, sp_attach, sp_pause, sp_resume, sp_rate, sp_stop, sp_poll,
                                    sp_destroy };
 
-/* T5e: a backend that sends every wait sample and switch INFLATE times, as a
+/* A backend that sends every wait sample and switch INFLATE times, as a
  * decoder re-emitting them would. */
 #define INFLATE 30
 static BackendStatus inf_poll(Backend *b, void *buf, size_t cap, size_t *len, uint32_t ms)
@@ -133,7 +136,7 @@ static Backend *inflate_create(void *ctx, StRun run, BackendStatus *status)
     return wrap_create(&inf_ops, status);
 }
 
-/* T5g: a start refused in the tracing setup; the env names the call */
+/* A start refused in the tracing setup; the env names the call */
 static BackendStatus fail_launch(Backend *b, const CaptureConfig *c, const LaunchSpec *s, uint32_t *pid)
 {
     (void)b; (void)c; (void)s; (void)pid;
@@ -173,7 +176,7 @@ static bool skip_attach(void *ctx, StRun run, LaunchSpec *spec, const char **why
     static const char *const envp[] = { NULL };
     (void)ctx;
     if (run == ST_RUN_ATTACH) { *why = "no attach target here"; return false; }
-    spec->path = argv[0]; spec->argv = argv; spec->envp = envp; spec->cwd = "/"; spec->uid = 501; spec->gid = 20;
+    spec->path = argv[0]; spec->argv = argv; spec->envp = envp; spec->cwd = "/"; spec->user = &zero_user;
     return true;
 }
 
@@ -218,11 +221,13 @@ int test_selftest(void)
 
     /* Another image's UUID: no module, no function, no profile, no stacks */
     fake_selftest_env(&env, stdout);
-    memcpy(env.uuid, fake_modules[FAKE_MOD_CHILD].uuid, 16);
+    memcpy(env.id, fake_modules[FAKE_MOD_CHILD].id, 16);
+    env.id_kind = MODULE_ID_MACHO_UUID;
+    env.id_len = 16;
     rc = run_env(&env, &res);
     CHECK(rc == 1);
-    CHECK(has("FAIL  module       workload module (by UUID) NOT seen"));
-    CHECK(has("FAIL  own module   workload module (by UUID): NOT found"));
+    CHECK(has("FAIL  module       workload module (by id) NOT seen"));
+    CHECK(has("FAIL  own module   workload module (by id): NOT found"));
     CHECK(has("FAIL  wake-ups     the callback thread was not found"));
 
     /* The callback's sleep is not the expected length */
@@ -238,7 +243,7 @@ int test_selftest(void)
     rc = run_env(&env, &res);
     CHECK(rc == 1 && res.failed == 2);
     CHECK(has("FAIL  refused      MESSAGE_NO_INSPECTION for the target: NO"));
-    CHECK(has("FAIL  own module   workload module (by UUID): found, at attach"));
+    CHECK(has("FAIL  own module   workload module (by id): found, at attach"));
 
     /* No lost record and no interrupt flag in the stream; no attach target */
     fake_selftest_env(&env, stdout);
@@ -254,7 +259,7 @@ int test_selftest(void)
     CHECK(has("SKIP  run          no attach target here"));
     CHECK(res.failed == 4 && res.skipped == 1 + 3);
 
-    /* T5e: with the OS's count both bounds pass; every wait sample and switch
+    /* With the OS's count both bounds pass; every wait sample and switch
      * sent 30 times fails them in every run (the forced-loss run has no rate
      * bound: the wait time per thread fails it) */
     fake_selftest_env(&env, stdout);
@@ -276,7 +281,7 @@ int test_selftest(void)
     for (const char *q = g_text; (q = strstr(q, "FAIL  switch bound")) != NULL; q++) bound_fails++;
     CHECK(bound_fails == 8);
 
-    /* T5g: a refused start says which call failed, not a bare "system error" */
+    /* A refused start says which call failed, not a bare "system error" */
     fake_selftest_env(&env, stdout);
     env.create = fail_create;
     env.start_error = fail_why;

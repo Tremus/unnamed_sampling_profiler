@@ -7,7 +7,7 @@
 #include "capture/backend.h"
 #include "capture/macos/kd_sys.h"
 
-/* The kernel side of one macOS capture (plan 5.2, 5.3): kperf timer and lazy
+/* The kernel side of one macOS capture: kperf timer and lazy
  * wait actions filtered to one pid, the kdebug buffer and type filter, enable,
  * read, pause, rate change and teardown, in the order of tools/spike/
  * kperf_spike.c (its STEP sequence and teardown). Pure logic over KdSys, so
@@ -46,7 +46,7 @@ typedef struct {
     int32_t  self_pid;
     int      buf_events;       /* asked of KERN_KDSETBUF */
     int      buf_events_req;   /* > 0: ask this instead of kds_buffer_events (the
-                                  selftest's forced loss, T5c); kept by kds_start */
+                                  selftest's forced loss); kept by kds_start */
 
     KdBufInfo before;          /* KERN_KDGETBUF before we changed anything */
     bool     held_before;      /* another tool had the session */
@@ -58,7 +58,7 @@ typedef struct {
     bool     wait_refused;     /* asked for, refused by the kernel */
     bool     typefilter_ok;    /* false: every class is traced (spike fallback) */
     bool     owner_known;      /* KERN_KDGETBUF's bufid was our pid after setup */
-    uint32_t action_count;     /* the kperf action count in effect (>= 2; T5g) */
+    uint32_t action_count;     /* the kperf action count in effect (>= 2) */
 
     const char *failed_step;   /* the step that failed, for messages */
     int         err;           /* its errno */
@@ -67,14 +67,15 @@ typedef struct {
 void kds_init(KdSession *s, const KdSys *sys);
 
 /* Trace buffer size in events. At least the kernel's own minimum,
- * (ncpu + 16) * 4 * 2048 (R1: bsd/kern/kdebug.c rounds KERN_KDSETBUF up to
+ * (ncpu + 16) * 4 * 2048 (bsd/kern/kdebug.c rounds KERN_KDSETBUF up to
  * that), at least the spike's 1 << 20, and 65536 per CPU for the interrupt
- * brackets (R2: two records per interrupt per CPU, not filtered by pid). */
+ * brackets (two records per interrupt per CPU, not filtered by pid). */
 int kds_buffer_events(uint32_t ncpu);
 
 /* The (class, subclass) pairs the backend traces: the spike's set (MACH_SCHED,
  * MACH_EXCP_INTR, DYLD_UUID, TRACE_DATA, PERF_GENERIC, PERF_CALLSTACK,
- * PERF_LAZY) and R1's (TRACE_STRING, TRACE_INFO, BSD_PROC). No BSD_EXCP_SC. */
+ * PERF_LAZY) and the lifecycle classes (TRACE_STRING, TRACE_INFO, BSD_PROC;
+ * docs/research/kdebug-lifecycle.md). No BSD_EXCP_SC. */
 void kds_build_typefilter(uint8_t bits[KD_TYPEFILTER_BYTES]);
 bool kds_typefilter_has(const uint8_t bits[KD_TYPEFILTER_BYTES], unsigned cls, unsigned sub);
 

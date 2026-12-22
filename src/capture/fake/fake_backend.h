@@ -3,7 +3,7 @@
 
 #include "capture/backend.h"
 
-/* The synthetic backend (plan 4.6): a deterministic stream shaped like
+/* The synthetic backend: a deterministic stream shaped like
  * tools/spike/target.c, with no OS involved. Needs no root. Addresses come
  * from fake_modules.h.
  *
@@ -51,7 +51,7 @@
  * Without CAPTURE_FOLLOW_CHILDREN no child event or sample is sent; without
  * CAPTURE_WAIT_STACKS no wait sample.
  *
- * Stacks (frames leaf first, lr separate, plan 5.4.1): burn_sin samples are
+ * Stacks (frames leaf first, lr separate): burn_sin samples are
  * {burn_sin, callback_thread, _pthread_start, thread_start} with lr =
  * frames[1]. burn_sqrt samples are a frameless leaf: {burn_sqrt,
  * _pthread_start, thread_start}, lr = the call site in callback_thread, which
@@ -76,9 +76,9 @@
 #define FAKE_N_PREEMPTIONS      4u
 /* whole stream, 1 kHz and 10 kHz (both flags, launch): records and bytes */
 #define FAKE_N_RECORDS          527u
-#define FAKE_N_BYTES            34592u
+#define FAKE_N_BYTES            34728u
 #define FAKE_N_RECORDS_10K      2225u
-#define FAKE_N_BYTES_10K        180728u
+#define FAKE_N_BYTES_10K        180864u
 
 /* NULL with *status set on failure. */
 Backend *backend_create_fake(BackendStatus *status);

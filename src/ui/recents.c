@@ -3,11 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <limits.h>
-#include <stdlib.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
+#include "base/os_file.h"
+#include "base/os_path.h"
+#include "base/os_proc.h"
 #include "capture/events.h"
 #include "ipc/protocol.h"
 #include "ui/bundle.h"
@@ -160,6 +159,44 @@ bool recents_save(const RecentList *rl)
 
 /* ------------------------------------------------------------- launching */
 
+#ifdef _WIN32
+/* The rules of CommandLineToArgvW for arguments after the first, so what the person types is what os_argv_to_cmdline
+ * writes back for the target: space, tab (and newline) separate; a quote toggles grouping; backslashes are literal
+ * unless a quote follows them (2n of them and a quote: n backslashes and the quote groups; 2n+1: n backslashes and a
+ * literal quote); inside quotes "" is one literal quote and ends the quoting. A quote still open at the
+ * end is an error (-1), where CommandLineToArgvW would quote to the end. No single quotes, and a backslash before a letter is just a backslash (C:\dir\file works). */
+int launch_split_args(const char *line, char *out, size_t cap)
+{
+    size_t k = 0;
+    int words = 0;
+    const char *p = line;
+#define PUT(ch) do { if (k + 1 >= cap) return -1; out[k++] = (ch); } while (0)
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+        if (!*p) break;
+        bool quoted = false;
+        while (*p && (quoted || (*p != ' ' && *p != '\t' && *p != '\n'))) {
+            size_t bs = 0;
+            while (*p == '\\') { bs++; p++; }
+            if (*p == '"') {
+                for (size_t i = 0; i < bs / 2; i++) PUT('\\');
+                if (bs & 1) PUT('"');
+                else if (quoted && p[1] == '"') { PUT('"'); quoted = false; p++; }   /* "" inside quotes: one quote, as CommandLineToArgvW */
+                else quoted = !quoted;
+                p++;
+            } else {
+                for (size_t i = 0; i < bs; i++) PUT('\\');
+                if (*p && (quoted || (*p != ' ' && *p != '\t' && *p != '\n'))) PUT(*p++);   /* a blank ends the word */
+            }
+        }
+        if (quoted) return -1;
+        PUT(0);
+        words++;
+    }
+#undef PUT
+    return words;
+}
+#else
 int launch_split_args(const char *line, char *out, size_t cap)
 {
     size_t k = 0;
@@ -194,6 +231,7 @@ int launch_split_args(const char *line, char *out, size_t cap)
 #undef PUT
     return words;
 }
+#endif
 
 typedef struct Buf {
     char  *p;
@@ -223,6 +261,22 @@ static void set_err(char *err, size_t cap, const char *msg)
     if (cap) snprintf(err, cap, "%s", msg);
 }
 
+/* Environment names are case-insensitive on Windows. */
+static bool name_equal(const char *a, const char *b, size_t n)
+{
+#ifdef _WIN32
+    for (size_t i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+        if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+        if (x != y) return false;
+    }
+    return true;
+#else
+    return strncmp(a, b, n) == 0;
+#endif
+}
+
 /* True when a line of the config's env text sets `name`. */
 static bool env_overridden(const char *text, const char *name, size_t nl)
 {
@@ -230,10 +284,38 @@ static bool env_overridden(const char *text, const char *name, size_t nl)
     while (*e) {
         const char *eol = strchr(e, '\n');
         size_t len = eol ? (size_t)(eol - e) : strlen(e);
-        if (len > nl && e[nl] == '=' && strncmp(e, name, nl) == 0) return true;
+        if (len > nl && e[nl] == '=' && name_equal(e, name, nl)) return true;
         e += eol ? len + 1 : len;
     }
     return false;
+}
+
+#ifdef _WIN32
+/* A PE image: "MZ", and "PE\0\0" where the DOS header's e_lfanew points. */
+static bool is_pe_image(const char *path)
+{
+    OsFile f = OS_FILE_INIT;
+    unsigned char dos[64], sig[4];
+    size_t got = 0;
+    bool ok = false;
+    if (os_file_open_read(path, OS_OPEN_REGULAR, &f) != OS_OK) return false;
+    if (os_file_read_at(f, dos, sizeof dos, 0, &got) == OS_OK && got == sizeof dos && dos[0] == 'M' && dos[1] == 'Z') {
+        uint32_t at = (uint32_t)dos[60] | (uint32_t)dos[61] << 8 | (uint32_t)dos[62] << 16 | (uint32_t)dos[63] << 24;
+        ok = os_file_read_at(f, sig, sizeof sig, at, &got) == OS_OK && got == sizeof sig && memcmp(sig, "PE\0\0", 4) == 0;
+    }
+    os_file_close(&f);
+    return ok;
+}
+#endif
+
+bool launch_exe_ok(const char *path)
+{
+    if (!os_file_is_executable(path)) return false;
+#ifdef _WIN32
+    return is_pe_image(path); /* a regular file named .exe that is a PE image */
+#else
+    return true;
+#endif
 }
 
 bool launch_resolve_exe(LaunchConfig *cfg, char *err, size_t err_cap)
@@ -246,13 +328,22 @@ bool launch_resolve_exe(LaunchConfig *cfg, char *err, size_t err_cap)
         if (!cfg->cwd[0]) memcpy(cfg->cwd, dir, strlen(dir) + 1);
         return true;
     }
-    char real[PATH_MAX];
-    if (!realpath(cfg->exe, real)) { set_err(err, err_cap, "No such executable. Give a path (the helper does not search PATH)."); return false; }
-    struct stat st;
-    if (stat(real, &st) != 0 || !S_ISREG(st.st_mode) || access(real, X_OK) != 0) {
+    char real[LAUNCH_EXE_MAX + 16];
+#ifdef _WIN32
+    /* GetFullPathNameW: the path against the GUI's directory, '/' as '\', no links resolved */
+    if (os_full_path(cfg->exe, real, sizeof real) != OS_OK) { set_err(err, err_cap, "That is not a usable path."); return false; }
+    OsFileInfo fi;
+    if (os_stat(real, true, &fi) != OS_OK) { set_err(err, err_cap, "No such executable. Give a path (the helper does not search PATH)."); return false; }
+    if (fi.kind != OS_KIND_FILE || !os_file_is_executable(real)) { set_err(err, err_cap, "That is not a program (a .exe file)."); return false; }
+    if (!is_pe_image(real)) { set_err(err, err_cap, "That .exe is not a Windows program (no PE header)."); return false; }
+#else
+    if (os_real_path(cfg->exe, real, sizeof real) != OS_OK) { set_err(err, err_cap, "No such executable. Give a path (the helper does not search PATH)."); return false; }
+    OsFileInfo fi;
+    if (os_stat(real, true, &fi) != OS_OK || fi.kind != OS_KIND_FILE || !os_file_is_executable(real)) {
         set_err(err, err_cap, "That is not an executable file.");
         return false;
     }
+#endif
     if (strlen(real) >= sizeof cfg->exe) { set_err(err, err_cap, "The executable path is too long."); return false; }
     memcpy(cfg->exe, real, strlen(real) + 1);
     return true;
@@ -262,14 +353,14 @@ void *launch_build_command(const LaunchConfig *cfg, uint32_t seq, uint32_t rate_
                            char *const *environ_in, char *err, size_t err_cap)
 {
     if (!cfg->exe[0]) { set_err(err, err_cap, "Choose an executable first."); return NULL; }
-    if (cfg->exe[0] != '/') { set_err(err, err_cap, "The executable path must be absolute."); return NULL; }
+    if (!os_path_is_absolute(cfg->exe)) { set_err(err, err_cap, "The executable path must be absolute."); return NULL; }
     static char words[LAUNCH_ARGS_LEN + 8];
     int nargs = launch_split_args(cfg->args, words, sizeof words);
     if (nargs < 0) { set_err(err, err_cap, "The arguments have an unclosed quote."); return NULL; }
 
     char cwd[LAUNCH_EXE_MAX];
     if (cfg->cwd[0]) snprintf(cwd, sizeof cwd, "%s", cfg->cwd);
-    else if (!getcwd(cwd, sizeof cwd)) { set_err(err, err_cap, "Cannot find a working directory."); return NULL; }
+    else if (os_cwd(cwd, sizeof cwd) != OS_OK) { set_err(err, err_cap, "Cannot find a working directory."); return NULL; }
 
     Buf b = { 0 };
     buf_str(&b, cfg->exe);

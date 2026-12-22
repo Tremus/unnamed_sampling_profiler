@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The filter bar's pure parts (T4j): sorted id lists, the system-library
+/* The filter bar's pure parts: sorted id lists, the system-library
  * mode, the search text and the screenshot --filter spec. No CUI, no session. */
 
 /* The query's search copy is limited (the AggLive copy fails over 1 MB), and a

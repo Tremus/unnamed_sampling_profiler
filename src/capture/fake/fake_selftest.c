@@ -1,9 +1,8 @@
-/* The selftest's synthetic env (selftest.h, T5c): the runs over
+/* The selftest's synthetic env (selftest.h): the runs over
  * backend_create_fake, with the workload recognised through fake_modules.h.
  * Needs no root and no OS; `profiler-helper --selftest --fake` and the tests
  * use it. */
 #include <string.h>
-#include <unistd.h>
 
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
@@ -32,12 +31,12 @@ static bool fake_workload(void *ctx, StRun run, LaunchSpec *spec, const char **w
     (void)why;
     static const char *const argv[] = { "/fake/bin/target", NULL };
     static const char *const envp[] = { NULL };
+    static const OsUser user; /* zeroed */
     spec->path = argv[0];
     spec->argv = argv;
     spec->envp = envp;
     spec->cwd = "/";
-    spec->uid = getuid() ? (uint32_t)getuid() : 501u; /* the fake target is not a process */
-    spec->gid = getgid() ? (uint32_t)getgid() : 20u;
+    spec->user = &user; /* the fake backend only checks it is set; the target is not a process */
     return true;
 }
 
@@ -53,7 +52,9 @@ void fake_selftest_env(SelftestEnv *env, FILE *out)
     env->out = out;
     env->system = "synthetic (fake backend, no OS)";
     env->backend_name = "fake";
-    memcpy(env->uuid, fake_modules[FAKE_MOD_TARGET].uuid, 16);
+    memcpy(env->id, fake_modules[FAKE_MOD_TARGET].id, 16);
+    env->id_kind = MODULE_ID_MACHO_UUID;
+    env->id_len = 16;
     /* In the synthetic stream the callback thread burns burn_sin and
      * burn_sqrt and wakes the waiter; the waiter's work is handle_block. */
     env->funcs[ST_FN_BURN_SIN] = fake_range(FAKE_FUNC_BURN_SIN);

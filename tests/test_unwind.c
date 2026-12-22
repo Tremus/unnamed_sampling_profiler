@@ -1,4 +1,4 @@
-/* Leaf unwind table (src/symbols/unwind.c, plan 5.4.1, T3e) on synthetic
+/* Leaf unwind table (src/symbols/unwind.c, docs/research/leaf-unwind.md) on synthetic
  * images: compact modes (regular and compressed pages), the prologue decode,
  * epilogues, DWARF CFI, stubs and x86_64; then the resolver's leaf_state on
  * build/spike_target (its sin stub and a function's prologue) and on the
@@ -286,7 +286,7 @@ static void test_arm64(void)
     CHECK(unwind_state(&t, STUBS_OFF + STUBS_SIZE) == UNWIND_NONE);
     CHECK(unwind_state(&t, 0x100000000ull) == UNWIND_NONE);
 
-    /* no function starts: nothing (R4: never a guess from the unwind index alone) */
+    /* no function starts: nothing (never a guess from the unwind index alone) */
     UnwindImage none = im;
     none.nstarts = 0;
     UnwindTable tn;
@@ -386,8 +386,9 @@ static void test_spike_target(void)
     memset(&d, 0, sizeof d);
     d.path = SPIKE_TARGET_PATH;
     d.path_len = (uint32_t)strlen(SPIKE_TARGET_PATH);
-    d.flags = SYM_DESC_UUID_KNOWN;
-    memcpy(d.uuid, bin.uuid, 16);
+    d.id_kind = MODULE_ID_MACHO_UUID;
+    d.id_len = 16;
+    memcpy(d.id, bin.uuid, 16);
     macho_close(&bin);
     arena_release(&a);
     CHECK(stub && burn);
@@ -430,11 +431,13 @@ static void test_cache_sin(void)
     if (!s) return;
     SymModuleDesc d;
     memset(&d, 0, sizeof d);
-    d.flags = SYM_DESC_UUID_KNOWN | SYM_DESC_SHARED_CACHE;
-    memcpy(d.uuid, u, 16);
+    d.flags = SYM_DESC_SHARED_CACHE;
+    d.id_kind = MODULE_ID_MACHO_UUID;
+    d.id_len = 16;
+    memcpy(d.id, u, 16);
     SymModule m = s->ops->add_module(s, &d);
     uint32_t st = 99;
-    /* sin: no compact entry, pacibsp; stp; mov x29 (R4): its entry has no frame yet */
+    /* sin: no compact entry, pacibsp; stp; mov x29: its entry has no frame yet */
     CHECK(wait_leaf(s, m, off, &st) == SYM_RESOLVED && st == SYM_LEAF_LINK);
     bool framed = false;
     for (uint64_t o = off; o < off + 64; o += 4)

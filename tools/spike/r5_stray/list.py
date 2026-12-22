@@ -1,4 +1,4 @@
-# R5 probe (throwaway): list the wait stacks (action 2) of a kperf_spike .kdraw grouped by stack.
+# Stray-wait probe (throwaway, docs/research/stray-wait-stacks.md): list the wait stacks (action 2) of a kperf_spike .kdraw grouped by stack.
 import sys,struct,collections
 import os; sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','r4_leaf')); from parse import load
 h,st=load(sys.argv[1]); print(h[:1],h[1:])

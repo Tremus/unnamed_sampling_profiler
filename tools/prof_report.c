@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #include <limits.h>
 
 #include "prof_report.h"
@@ -52,9 +51,22 @@ typedef struct {
 typedef struct {
     uint32_t pid;
     uint32_t flags;
+    uint32_t id_kind, id_len;
+    uint8_t  id[MODULE_ID_MAX];
     uint64_t base, size, loaded_ns, unloaded_ns;
     char     path[96];
 } Module;
+
+/* " id=<kind>:<hex>" for a module with an id, else "". */
+static void module_id_text(const Module *m, char *buf, size_t cap)
+{
+    static const char *const kinds[] = { "", "macho", "pe", "elf" };
+    buf[0] = 0;
+    if (!m->id_kind || m->id_kind >= sizeof kinds / sizeof *kinds || cap < 2u * MODULE_ID_MAX + 12u) return;
+    int n = snprintf(buf, cap, " id=%s:", kinds[m->id_kind]);
+    for (uint32_t i = 0; i < m->id_len && n > 0 && (size_t)n + 3 < cap; i++)
+        n += snprintf(buf + n, cap - (size_t)n, "%02x", m->id[i]);
+}
 
 typedef struct {
     Thread   threads[MAX_THREADS];
@@ -69,6 +81,7 @@ typedef struct {
     uint64_t on_cpu_samples, wait_samples, truncated, wait_unknown, frames_total;
     uint64_t switches, wakeups, wakeups_in_interrupt;
     uint64_t lost_records, lost_count, lost_unknown;
+    uint64_t lost_stack_records, lost_stack_samples; /* LOST_STACK, apart */
     uint64_t messages, procs_created, procs_exited, execs;
     uint32_t rate_hz, pid;
     uint64_t t_first, t_last;
@@ -230,6 +243,11 @@ void prof_report_event(const RecordHeader *h)
         memset(d, 0, sizeof *d);
         d->pid = m->pid;
         d->flags = m->flags;
+        if (module_id_valid(m->id_kind, m->id_len)) {
+            d->id_kind = m->id_kind;
+            d->id_len = m->id_len;
+            memcpy(d->id, m->id, m->id_len);
+        }
         d->base = m->base;
         d->size = m->size;
         d->loaded_ns = m->time_ns;
@@ -251,6 +269,11 @@ void prof_report_event(const RecordHeader *h)
     case EVENT_LOST: {
         const EventLost *l = (const EventLost *)(const void *)h;
         if (h->size < sizeof *l) return;
+        if (l->flags & LOST_STACK) { /* samples without their user stack (Windows): not a gap */
+            r->lost_stack_records++;
+            r->lost_stack_samples += l->count;
+            break;
+        }
         r->lost_records++;
         if (l->flags & LOST_COUNT_KNOWN) r->lost_count += l->count; else r->lost_unknown++;
         break;
@@ -328,6 +351,9 @@ void prof_report_print(FILE *out, double seconds)
     fprintf(out, "lost-event records: %llu, events lost: %llu, losses of unknown size: %llu\n",
            (unsigned long long)r->lost_records, (unsigned long long)r->lost_count,
            (unsigned long long)r->lost_unknown);
+    if (r->lost_stack_records)
+        fprintf(out, "samples dropped, user stack did not arrive: %llu (%llu records)\n",
+                (unsigned long long)r->lost_stack_samples, (unsigned long long)r->lost_stack_records);
 
     /* Wait stacks, grouped when frame for frame identical. */
     qsort(r->sites, (size_t)r->nsites, sizeof r->sites[0], cmp_site_desc);
@@ -388,9 +414,11 @@ void prof_report_print(FILE *out, double seconds)
            (unsigned long long)r->execs);
     for (int i = 0; i < r->nmodules; i++) {
         const Module *m = &r->modules[i];
-        fprintf(out, "  pid %-6u 0x%012llx + 0x%-9llx %s%s%s\n", m->pid, (unsigned long long)m->base,
+        char idtext[2 * MODULE_ID_MAX + 16];
+        module_id_text(m, idtext, sizeof idtext);
+        fprintf(out, "  pid %-6u 0x%012llx + 0x%-9llx %s%s%s%s\n", m->pid, (unsigned long long)m->base,
                (unsigned long long)m->size, m->path[0] ? m->path : "(no path)",
-               (m->flags & MODULE_SHARED_CACHE) ? " [shared cache]" : "",
+               (m->flags & MODULE_SHARED_CACHE) ? " [shared cache]" : "", idtext,
                m->unloaded_ns ? " [unloaded]" : "");
     }
     if (r->modules_dropped) fprintf(out, "modules beyond the table: %llu\n", (unsigned long long)r->modules_dropped);

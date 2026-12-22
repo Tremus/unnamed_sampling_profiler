@@ -1,38 +1,41 @@
 #include "ui/feed.h"
 
-#include <errno.h>
-#include <pthread.h>
-#include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include "base/atomic.h"
+#include "base/os_file.h"
+#include "base/os_proc.h"
+#include "base/os_thread.h"
+#include "base/os_user.h"
 #include "ipc/protocol.h"
 #include "ipc/transport.h"
 
 #define FEED_QUEUE 8u
 #define FEED_MSG   256u
 
-extern char **environ;
+#ifdef _WIN32
+#define NO_HELPER_FORMAT "No capture helper is running at %s. Run profiler-helper.exe from an elevated terminal"
+#else
+#define NO_HELPER_FORMAT "No capture helper is running at %s. Start it with: sudo profiler-helper"
+#endif
 
 struct Feed {
     Session  *session;
     void    (*wake)(void *user);
     void     *wake_user;
-    pthread_t thread;
+    OsThread  thread;
     bool      thread_started;
+    IpcWaker *waker;        /* wakes the ingest thread's waits: a queued command, a connect, quit */
 
     uint32_t  state;        /* atomic FeedState */
     uint32_t  done;         /* atomic: stream ended and published */
     uint32_t  quit;         /* atomic */
+    uint32_t  attempts;     /* atomic; connect requests taken by the ingest thread, written by it only */
 
-    pthread_mutex_t lock;   /* guards everything below */
-    char      path[512];
+    OsMutex   lock;         /* guards everything below */
+    char      path[IPC_ENDPOINT_MAX];
     char      message[FEED_MSG];
     void     *queue[FEED_QUEUE];
     uint32_t  queued;
@@ -41,10 +44,13 @@ struct Feed {
     int32_t   reply_status;
     bool      connect_pending; /* a connect request the thread has not taken */
     bool      launch_fake;
+    uint32_t  expect_pid;      /* launch_fake: the pid of the helper we started; its server must be that process */
     uint32_t  fake_rate;
 
-    pid_t     helper_pid;   /* a helper this feed spawned, UI thread only */
+    OsProc    helper;       /* a helper this feed spawned, UI thread only */
+    bool      has_helper;
     char      tmpdir[512];
+    char      sock[IPC_ENDPOINT_MAX]; /* POSIX: the socket in tmpdir (removed at destroy) */
 };
 
 static void set_state(Feed *f, FeedState s)
@@ -55,9 +61,9 @@ static void set_state(Feed *f, FeedState s)
 
 static void set_message(Feed *f, const char *fmt, const char *arg)
 {
-    pthread_mutex_lock(&f->lock);
+    os_mutex_lock(&f->lock);
     snprintf(f->message, sizeof f->message, fmt, arg ? arg : "");
-    pthread_mutex_unlock(&f->lock);
+    os_mutex_unlock(&f->lock);
 }
 
 static bool send_hello(IpcConn *c)
@@ -75,22 +81,43 @@ static bool send_hello(IpcConn *c)
  * was just spawned has time to listen. */
 static bool open_conn(Feed *f, IpcConn *c, const char *path)
 {
-    int fd = -1;
-    for (int i = 0; i < 400 && !atomic_load_acquire_u32(&f->quit); i++) {
-        fd = ipc_connect(path);
-        if (fd >= 0) break;
-        session_publish(f->session); /* stay the writer while we look */
-        usleep(10000);
+    IpcHandle ch = NULL;
+    /* Only the default endpoint is held to the privileged-server rule (transport.h);
+     * a private endpoint of a fake helper, or --socket, is not. */
+    uint32_t flags = 0;
+    char def[IPC_ENDPOINT_MAX];
+    OsUser me;
+    if (os_user_current(&me) == OS_OK) {
+        if (ipc_default_endpoint(&me, def, sizeof def) && strcmp(def, path) == 0) flags = IPC_CONNECT_PRIVILEGED_SERVER;
+        os_user_release(&me);
     }
-    if (fd < 0) {
-        pthread_mutex_lock(&f->lock);
-        bool fake = f->launch_fake;
-        pthread_mutex_unlock(&f->lock);
-        if (fake) set_message(f, "The synthetic helper did not start listening at %s", path);
-        else set_message(f, "No capture helper is running at %s. Start it with: sudo profiler-helper", path);
+    os_mutex_lock(&f->lock);
+    bool fake = f->launch_fake;
+    uint32_t want_pid = f->expect_pid;
+    os_mutex_unlock(&f->lock);
+    IpcError err = IPC_ERR_NO_SERVER;
+    for (int i = 0; i < 400 && !atomic_load_acquire_u32(&f->quit); i++) {
+        err = ipc_connect_server(path, flags, want_pid, &ch);
+        if (err == IPC_OK) break;
+        ch = NULL;
+        /* Someone is there but is not the helper: waiting will not change that. */
+#ifdef _WIN32
+        if (err == IPC_ERR_NOT_PRIVILEGED || err == IPC_ERR_DENIED || err == IPC_ERR_WRONG_SERVER) break;
+#else /* DENIED can be the instant between the helper's bind (root, 0600) and its chown to us */
+        if (err == IPC_ERR_NOT_PRIVILEGED || err == IPC_ERR_WRONG_SERVER) break;
+#endif
+        session_publish(f->session); /* stay the writer while we look */
+        ipc_waker_wait(f->waker, 10);
+    }
+    if (!ch) {
+        if (err == IPC_ERR_NOT_PRIVILEGED || err == IPC_ERR_DENIED || err == IPC_ERR_WRONG_SERVER) {
+            if (fake) set_message(f, "Another process serves the fake helper's endpoint %s and was refused", path);
+            else set_message(f, "The process at %s is not an elevated profiler-helper and was refused", path);
+        } else if (fake) set_message(f, "The synthetic helper did not start listening at %s", path);
+        else set_message(f, NO_HELPER_FORMAT, path);
         return false;
     }
-    if (!ipc_conn_init(c, fd, 1u << 20)) return false;
+    if (!ipc_conn_init(c, ch, 1u << 20)) return false;
     const RecordHeader *r;
     if (ipc_conn_recv(c, 3000, &r) != IPC_REC_OK || r->type != PROTO_HELLO) {
         set_message(f, "The helper at %s did not answer", path);
@@ -133,13 +160,13 @@ static void flush_queue(Feed *f, IpcConn *c)
 {
     for (;;) {
         void *rec = NULL;
-        pthread_mutex_lock(&f->lock);
+        os_mutex_lock(&f->lock);
         if (f->queued) {
             rec = f->queue[0];
             memmove(f->queue, f->queue + 1, (FEED_QUEUE - 1) * sizeof f->queue[0]);
             f->queued--;
         }
-        pthread_mutex_unlock(&f->lock);
+        os_mutex_unlock(&f->lock);
         if (!rec) return;
         ipc_conn_send_blocking(c, rec, 2000);
         free(rec);
@@ -170,16 +197,17 @@ static void *ingest_main(void *arg)
         if (!open) {
             char path[512];
             bool want;
-            pthread_mutex_lock(&f->lock);
+            os_mutex_lock(&f->lock);
             want = f->connect_pending;
             f->connect_pending = false;
             snprintf(path, sizeof path, "%s", f->path);
-            pthread_mutex_unlock(&f->lock);
+            os_mutex_unlock(&f->lock);
             if (!want) {
                 session_publish(s);
-                usleep(5000);
+                ipc_waker_wait(f->waker, 5);
                 continue;
             }
+            atomic_store_release_u32(&f->attempts, atomic_load_acquire_u32(&f->attempts) + 1u);
             atomic_store_release_u32(&f->done, 0);
             set_state(f, FEED_CONNECTING);
             if (!open_conn(f, &c, path)) {
@@ -191,10 +219,10 @@ static void *ingest_main(void *arg)
             stopped_seen = stop_sent = reported = false;
             set_message(f, "%s", "");
             set_state(f, FEED_CONNECTED);
-            pthread_mutex_lock(&f->lock);
+            os_mutex_lock(&f->lock);
             bool launch = f->launch_fake;
             uint32_t rate = f->fake_rate;
-            pthread_mutex_unlock(&f->lock);
+            os_mutex_unlock(&f->lock);
             if (launch) {
                 unsigned char buf[256];
                 if (build_fake_launch(buf, sizeof buf, rate)) ipc_conn_send_blocking(&c, buf, 2000);
@@ -203,7 +231,7 @@ static void *ingest_main(void *arg)
         }
 
         flush_queue(f, &c);
-        ipc_conn_wait(&c, 10, false);
+        ipc_conn_wait(&c, 10, false, f->waker);
         ipc_conn_fill(&c);
         const RecordHeader *rec;
         bool any = false;
@@ -212,11 +240,11 @@ static void *ingest_main(void *arg)
             any = true;
             if (rec->type == PROTO_REPLY) {
                 const ProtoReply *r = (const ProtoReply *)(const void *)rec;
-                pthread_mutex_lock(&f->lock);
+                os_mutex_lock(&f->lock);
                 f->have_reply = true;
                 f->reply_seq = r->seq;
                 f->reply_status = r->status;
-                pthread_mutex_unlock(&f->lock);
+                os_mutex_unlock(&f->lock);
                 continue;
             }
             if (rec->type >= PROTO_HELLO) continue;
@@ -264,9 +292,15 @@ Feed *feed_create(Session *session, void (*wake)(void *user), void *user)
     f->session = session;
     f->wake = wake;
     f->wake_user = user;
-    pthread_mutex_init(&f->lock, NULL);
-    if (pthread_create(&f->thread, NULL, ingest_main, f) != 0) {
-        pthread_mutex_destroy(&f->lock);
+    f->waker = ipc_waker_create();
+    if (!f->waker || !os_mutex_init(&f->lock)) {
+        ipc_waker_destroy(f->waker);
+        free(f);
+        return NULL;
+    }
+    if (!os_thread_start(&f->thread, ingest_main, f)) {
+        os_mutex_destroy(&f->lock);
+        ipc_waker_destroy(f->waker);
         free(f);
         return NULL;
     }
@@ -279,55 +313,63 @@ void feed_destroy(Feed *f)
     if (!f) return;
     atomic_store_release_u32(&f->quit, 1);
     session_request_quit(f->session);
-    if (f->thread_started) pthread_join(f->thread, NULL);
-    if (f->helper_pid > 0) {
-        kill(f->helper_pid, SIGTERM);
-        int st;
-        waitpid(f->helper_pid, &st, 0);
+    ipc_waker_wake(f->waker);
+    if (f->thread_started) os_thread_join(&f->thread);
+    if (f->has_helper) {
+        os_proc_terminate(&f->helper); /* false when it has ended already */
+        os_proc_wait(&f->helper, OS_WAIT_FOREVER, NULL);
     }
-    if (f->tmpdir[0]) {
-        char p[600];
-        snprintf(p, sizeof p, "%s/helper.sock", f->tmpdir);
-        unlink(p);
-        snprintf(p, sizeof p, "%s/helper.sock.lock", f->tmpdir);
-        unlink(p);
-        rmdir(f->tmpdir);
+    if (f->sock[0]) {
+        char p[IPC_ENDPOINT_MAX + 8];
+        os_remove_file(f->sock);
+        snprintf(p, sizeof p, "%s.lock", f->sock);
+        os_remove_file(p);
     }
+    if (f->tmpdir[0]) os_remove_dir(f->tmpdir);
     for (uint32_t i = 0; i < f->queued; i++) free(f->queue[i]);
-    pthread_mutex_destroy(&f->lock);
+    os_mutex_destroy(&f->lock);
+    ipc_waker_destroy(f->waker);
     free(f);
 }
 
 bool feed_connect(Feed *f, const char *socket_path)
 {
     if (!f || !socket_path || strlen(socket_path) >= sizeof f->path) return false;
-    pthread_mutex_lock(&f->lock);
+    os_mutex_lock(&f->lock);
     snprintf(f->path, sizeof f->path, "%s", socket_path);
     f->connect_pending = true;
-    pthread_mutex_unlock(&f->lock);
+    os_mutex_unlock(&f->lock);
+    ipc_waker_wake(f->waker);
     return true;
 }
 
 bool feed_start_fake(Feed *f, const char *helper_path, uint32_t rate_hz)
 {
     if (!f || !helper_path) return false;
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || !*tmp) tmp = "/tmp";
-    snprintf(f->tmpdir, sizeof f->tmpdir, "%s/profiler-fake-XXXXXX", tmp);
-    if (!mkdtemp(f->tmpdir)) { f->tmpdir[0] = 0; return false; }
-    char sock[600];
+    /* POSIX: a socket in a private (owner-only) directory. Windows: a pipe named from 128
+     * random bits; open_conn also checks that its server is the helper started below. */
+    char sock[IPC_ENDPOINT_MAX];
+#ifdef _WIN32
+    unsigned char rnd[16];
+    if (os_random_bytes(rnd, sizeof rnd) != OS_OK) return false;
+    int n = snprintf(sock, sizeof sock, "\\\\.\\pipe\\profiler-fake-");
+    for (size_t i = 0; i < sizeof rnd; i++) n += snprintf(sock + n, sizeof sock - (size_t)n, "%02x", rnd[i]);
+#else
+    if (os_temp_dir("profiler-fake-", f->tmpdir, sizeof f->tmpdir) != OS_OK) { f->tmpdir[0] = 0; return false; }
     snprintf(sock, sizeof sock, "%s/helper.sock", f->tmpdir);
-    char *argv[] = { (char *)helper_path, (char *)"--fake", (char *)"--once", (char *)"--socket", sock, NULL };
-    int err = posix_spawnp(&f->helper_pid, helper_path, NULL, NULL, argv, environ);
-    if (err != 0) {
-        f->helper_pid = 0;
+    snprintf(f->sock, sizeof f->sock, "%s", sock);
+#endif
+    const char *argv[] = { helper_path, "--fake", "--once", "--socket", sock, NULL };
+    if (os_proc_spawn(&f->helper, helper_path, argv) != OS_OK) {
         set_message(f, "Could not start the fake helper %s", helper_path);
         return false;
     }
-    pthread_mutex_lock(&f->lock);
+    f->has_helper = true;
+    os_mutex_lock(&f->lock);
     f->launch_fake = true;
+    f->expect_pid = f->helper.pid;
     f->fake_rate = rate_hz;
-    pthread_mutex_unlock(&f->lock);
+    os_mutex_unlock(&f->lock);
     return feed_connect(f, sock);
 }
 
@@ -344,21 +386,27 @@ bool feed_send(Feed *f, const void *rec)
     void *copy = malloc(h->size);
     if (!copy) return false;
     memcpy(copy, rec, h->size);
-    pthread_mutex_lock(&f->lock);
+    os_mutex_lock(&f->lock);
     bool ok = f->queued < FEED_QUEUE;
     if (ok) f->queue[f->queued++] = copy;
-    pthread_mutex_unlock(&f->lock);
+    os_mutex_unlock(&f->lock);
     if (!ok) free(copy);
+    else ipc_waker_wake(f->waker);
     return ok;
 }
 
 bool feed_last_reply(Feed *f, uint32_t *seq, int32_t *status)
 {
-    pthread_mutex_lock(&f->lock);
+    os_mutex_lock(&f->lock);
     bool have = f->have_reply;
     if (have) { if (seq) *seq = f->reply_seq; if (status) *status = f->reply_status; }
-    pthread_mutex_unlock(&f->lock);
+    os_mutex_unlock(&f->lock);
     return have;
+}
+
+uint32_t feed_attempts(const Feed *f)
+{
+    return atomic_load_acquire_u32(&f->attempts);
 }
 
 FeedState feed_state(const Feed *f)
@@ -370,9 +418,9 @@ void feed_message(const Feed *f, char *buf, uint32_t cap)
 {
     Feed *m = (Feed *)(void *)f;
     if (!cap) return;
-    pthread_mutex_lock(&m->lock);
+    os_mutex_lock(&m->lock);
     snprintf(buf, cap, "%s", f->message);
-    pthread_mutex_unlock(&m->lock);
+    os_mutex_unlock(&m->lock);
 }
 
 bool feed_done(const Feed *f)

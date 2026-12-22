@@ -4,11 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef _WIN32
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
+#include "base/os_file.h"
 
 /* Constants of <mach-o/loader.h>, <mach-o/nlist.h>, <mach-o/fat.h>, written
  * out so this file builds on any host. Mach-O files are little-endian on every
@@ -472,27 +468,18 @@ static MachOError parse_slice(MachO *m, uint32_t want_cpu, Arena *arena) {
     return MACHO_OK;
 }
 
-/* A byte source: caller memory, or an open file read with pread. */
+/* A byte source: caller memory, or an open file read with os_file_read_at. */
 typedef struct {
     const uint8_t *mem;
-    int            fd;
+    OsFile         file;
     uint64_t       size;
 } Src;
 
 static bool src_read(const Src *s, uint64_t off, void *dst, size_t len) {
     if (!in_range(off, len, s->size)) return false;
     if (s->mem) { memcpy(dst, s->mem + off, len); return true; }
-#ifndef _WIN32
-    uint8_t *d = dst;
-    while (len) {
-        ssize_t r = pread(s->fd, d, len, (off_t)off);
-        if (r <= 0) return false;
-        d += r; off += (uint64_t)r; len -= (size_t)r;
-    }
-    return true;
-#else
-    return false;
-#endif
+    size_t got = 0;
+    return os_file_read_at(s->file, dst, len, off, &got) == OS_OK && got == len;
 }
 
 /* LC_UUID of the thin Mach-O slice [off, off+sz) of src. */
@@ -594,26 +581,21 @@ static MachOError open_src(MachO *m, const Src *src, const MachOWant *want, Aren
 }
 
 MachOError macho_open_mem(MachO *m, const void *data, size_t size, const MachOWant *want, Arena *arena) {
-    Src src = { data, -1, size };
+    Src src = { data, OS_FILE_INIT, size };
     return open_src(m, &src, want, arena);
 }
 
 MachOError macho_open(MachO *m, const char *path, const MachOWant *want, Arena *arena) {
     memset(m, 0, sizeof *m);
-#ifdef _WIN32
-    (void)path; (void)want; (void)arena;
-    return MACHO_ERR_IO;
-#else
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return MACHO_ERR_IO;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return MACHO_ERR_IO; }
-    if (st.st_size < 8) { close(fd); return MACHO_ERR_TRUNCATED; }
-    Src src = { NULL, fd, (uint64_t)st.st_size };
+    OsFile f = OS_FILE_INIT;
+    if (os_file_open_read(path, OS_OPEN_REGULAR, &f) != OS_OK) return MACHO_ERR_IO;
+    uint64_t size = 0;
+    if (os_file_size(f, &size) != OS_OK) { os_file_close(&f); return MACHO_ERR_IO; }
+    if (size < 8) { os_file_close(&f); return MACHO_ERR_TRUNCATED; }
+    Src src = { NULL, f, size };
     MachOError e = open_src(m, &src, want, arena);
-    close(fd);
+    os_file_close(&f);
     return e;
-#endif
 }
 
 void macho_close(MachO *m) {

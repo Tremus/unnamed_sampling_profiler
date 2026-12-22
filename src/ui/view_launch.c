@@ -1,20 +1,18 @@
-/* Launch panel and recent targets (plan 3.1, 4.9). The form edits one
+/* Launch panel and recent targets. The form edits one
  * LaunchConfig; Launch sends CMD_LAUNCH through the feed and files the
  * configuration at the top of the recent list, which is saved in the user's
  * config directory. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-
-#include <limits.h>
-#include <time.h>
-#include <sys/stat.h>
 
 #include <cui/cui.h>
 #include <cui/cui_app.h>
 #include <cui/cui_icons.h>
 
+#include "base/os_file.h"
+#include "base/os_path.h"
+#include "base/os_time.h"
 #include "capture/backend.h"
 #include "capture/events.h"
 #include "ipc/protocol.h"
@@ -23,7 +21,9 @@
 #include "ui/recents.h"
 #include "ui/view.h"
 
-extern char **environ;
+#ifndef _WIN32
+extern char **environ; /* Windows: stdlib.h defines the name */
+#endif
 
 /* The panel's own state: the form text (the user's editing, not model data)
  * and the persisted list with a cached "executable exists" per entry. */
@@ -54,12 +54,10 @@ void view_launch_set_target(const char *path)
 bool view_launch_again_ready(void) { return g.have_last; }
 
 /* What launching the form's executable would run: for an application bundle the
- * resolved path (plan 4.9), else nothing. */
+ * resolved path, else nothing. */
 static double now_s(void)
 {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+    return (double)os_mono_ns() * 1e-9;
 }
 
 static void make_preview(void)
@@ -76,18 +74,18 @@ static void make_preview(void)
     }
 }
 
-/* Once a second, on the UI thread: access() or stat() per entry, and the plist is read only for the entry
+/* Once a second, on the UI thread: os_file_is_executable or os_stat per entry, and the plist is read only for the entry
  * that is also shown in the preview (its result is the preview's). */
 static void check_exists(void)
 {
     for (uint32_t i = 0; i < g.recents.count; i++) {
         const char *exe = g.recents.items[i].exe;
-        struct stat st;
-        if (exe[0] != '/') g.exists[i] = false;
+        OsFileInfo fi;
+        if (!os_path_is_absolute(exe)) g.exists[i] = false;
         else if (bundle_name_is_app(exe)) {
-            g.exists[i] = stat(exe, &st) == 0 && S_ISDIR(st.st_mode);
+            g.exists[i] = os_stat(exe, true, &fi) == OS_OK && fi.kind == OS_KIND_DIR;
             if (g.exists[i] && !strcmp(exe, g.shown_for)) g.exists[i] = g.preview_ok;
-        } else g.exists[i] = access(exe, X_OK) == 0;
+        } else g.exists[i] = launch_exe_ok(exe);
     }
     g.dirty = false;
 }
@@ -143,8 +141,8 @@ static void launch_config(ViewCtx *vc, const LaunchConfig *typed)
     LaunchConfig keep = run;
     if (bundle_is_app(typed->exe)) {
         keep = *typed;
-        char real[PATH_MAX];
-        if (realpath(typed->exe, real) && strlen(real) < sizeof keep.exe) memcpy(keep.exe, real, strlen(real) + 1);
+        char real[LAUNCH_EXE_MAX + 16];
+        if (os_real_path(typed->exe, real, sizeof real) == OS_OK && strlen(real) < sizeof keep.exe) memcpy(keep.exe, real, strlen(real) + 1);
     }
     g.last = keep;
     g.have_last = true;
@@ -230,7 +228,7 @@ void view_launch_draw(ViewCtx *vc)
     }
 
     FeedState fs = vc->feed ? feed_state(vc->feed) : FEED_IDLE;
-    /* after a capture ended, Launch starts a new one: the app replaces the session (plan 4.9) */
+    /* after a capture ended, Launch starts a new one: the app replaces the session */
     bool can_launch = vc->screenshot || fs == FEED_CONNECTED || fs == FEED_STOPPED;
 
     cui_scroll(ui, .id = "launch-scroll", .width = CUI_FILL, .height = CUI_FILL, .pad = 10, .gap = 8) {

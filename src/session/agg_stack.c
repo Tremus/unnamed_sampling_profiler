@@ -1,5 +1,5 @@
 /* Stack mapping shared by the wait table and the flame chart: see agg_stack.h.
- * The logic follows aggregate_tree.c (T2d, T2f) frame for frame: a session
+ * The logic follows aggregate_tree.c frame for frame: a session
  * node maps to its result tree node once and is cached, except a leaf that is
  * resolved per sample (stub folding, or a spliced link register). */
 #include <string.h>

@@ -6,7 +6,7 @@
 
 #include "session/session.h"
 
-/* Pure layout for the flame graph view (plan 4.9): no CUI types, no symbols.
+/* Pure layout for the flame graph view: no CUI types, no symbols.
  * The view turns these into cui_flame_span arrays and names them. */
 
 /* Nanoseconds as the seconds cui_flame_graph takes. */

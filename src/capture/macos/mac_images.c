@@ -1,4 +1,4 @@
-/* Module facts from the system for the macOS backend (T1h). See mac_images.h.
+/* Module facts from the system for the macOS backend. See mac_images.h.
  * Layouts: the SDK's mach-o/dyld_images.h (dyld_all_image_infos,
  * dyld_image_info, dyld_uuid_info), mach/task_info.h (TASK_DYLD_INFO) and
  * mach-o/loader.h (mach_header_64, LC_UUID). */
@@ -17,7 +17,7 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 
-/* Exported by libdyld, declared in dyld's private dyld_priv.h (R2's probe
+/* Exported by libdyld, declared in dyld's private dyld_priv.h (see the probe
  * tools/spike/r2_cache_probe.c). Weak, so a libdyld without them leaves the
  * length unknown rather than failing to load. */
 extern const void *_dyld_get_shared_cache_range(size_t *length) __attribute__((weak_import));
@@ -128,8 +128,9 @@ static void send(const Out *o, uint64_t base, uint64_t size, const uint8_t *uuid
     if (uuid) {
         static const uint8_t zero[16];
         if (memcmp(uuid, zero, 16) != 0) {
-            memcpy(e->uuid, uuid, 16);
-            e->flags |= MODULE_UUID_KNOWN;
+            memcpy(e->id, uuid, 16);
+            e->id_kind = MODULE_ID_MACHO_UUID;
+            e->id_len = 16;
         }
     }
     e->path_len = path_len;

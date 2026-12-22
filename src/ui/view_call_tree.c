@@ -1,4 +1,4 @@
-/* Call tree view (plan 3.3, 4.9): the top-down tree of the current query as a
+/* Call tree view: the top-down tree of the current query as a
  * sortable tree table with total, self, samples and module columns.
  *
  * The aggregate tree is the model; this file keeps only UI state: which nodes
@@ -340,7 +340,7 @@ void view_call_tree_draw(ViewCtx *vc)
      * generation of the result changes (a provisional function key has another
      * identity once it is resolved, so its path hash changes), until the user
      * has opened or closed something. Nodes the user opened or selected under
-     * provisional keys do not survive a regroup (plan 4.9). */
+     * provisional keys do not survive a regroup. */
     if (!s->touched && (!s->auto_done || p->h.symbols_generation != s->gen_seen)) {
         s->open_n = 0;
         s->hot_req = true;

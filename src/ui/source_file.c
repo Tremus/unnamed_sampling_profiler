@@ -1,12 +1,11 @@
 #include "ui/source_file.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+
+#include "base/os_file.h"
+#include "base/os_path.h"
 
 const char *source_status_text(SourceStatus st)
 {
@@ -14,7 +13,7 @@ const char *source_status_text(SourceStatus st)
     case SRC_OK:        return "ok";
     case SRC_BAD_PATH:  return "The path is not one this view will open (it must be absolute, free of \"..\", and name a source file).";
     case SRC_NOT_FOUND: return "The file does not exist on this machine.";
-    case SRC_DENIED:    return "The file is not shown: it is a symbolic link, not a regular file, or not readable.";
+    case SRC_DENIED:    return "The file is not shown: it is a symbolic link or junction, not a regular file, or not readable.";
     case SRC_IO:        return "The file could not be read.";
     case SRC_NO_MEMORY: return "Out of memory.";
     }
@@ -31,7 +30,7 @@ static const char *const k_ext[] = {
 static bool ext_ok(const char *path, size_t n)
 {
     size_t i = n;
-    while (i > 0 && path[i - 1] != '.' && path[i - 1] != '/') i--;
+    while (i > 0 && path[i - 1] != '.' && !os_path_is_sep(path[i - 1])) i--;
     if (i == 0 || path[i - 1] != '.') return false;
     const char *e = path + i;
     size_t en = n - i;
@@ -49,77 +48,59 @@ static bool ext_ok(const char *path, size_t n)
 
 SourceStatus source_path_check(const char *path)
 {
-    if (!path || path[0] != '/') return SRC_BAD_PATH;
+    if (!path || !os_path_is_absolute(path)) return SRC_BAD_PATH;
     size_t n = strlen(path);
     if (n == 0 || n >= SRC_MAX_PATH) return SRC_BAD_PATH;
     for (size_t i = 0; i < n; i++)
         if ((unsigned char)path[i] < 0x20 || path[i] == 0x7f) return SRC_BAD_PATH;
+#ifdef _WIN32
+    /* Only "X:\" or "X:/": a UNC path (\\server\share, \\?\, \\.\) in debug info would make the GUI open a network
+     * connection and offer the user's credentials. */
+    {
+        char d = path[0];
+        bool letter = (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z');
+        if (!letter || path[1] != ':' || !os_path_is_sep(path[2])) return SRC_BAD_PATH;
+    }
+    /* A colon names a stream and the rest are wildcards or reserved: only the drive's colon is a name character here. */
+    for (size_t i = 0; i < n; i++)
+        if (strchr("*?\"<>|", path[i]) || (path[i] == ':' && i != 1)) return SRC_BAD_PATH;
+#endif
     /* no ".." component (and no "." one: nothing legitimate writes it) */
     for (size_t i = 0; i < n;) {
-        while (i < n && path[i] == '/') i++;
+        while (i < n && os_path_is_sep(path[i])) i++;
         size_t s = i;
-        while (i < n && path[i] != '/') i++;
+        while (i < n && !os_path_is_sep(path[i])) i++;
         size_t cl = i - s;
         if (cl == 2 && path[s] == '.' && path[s + 1] == '.') return SRC_BAD_PATH;
         if (cl == 1 && path[s] == '.') return SRC_BAD_PATH;
     }
-    if (path[n - 1] == '/') return SRC_BAD_PATH;
+    if (os_path_is_sep(path[n - 1])) return SRC_BAD_PATH;
     return ext_ok(path, n) ? SRC_OK : SRC_BAD_PATH;
 }
 
 /* ------------------------------------------------------------------ open */
 
-/* Open path component by component with O_NOFOLLOW, so no directory or file on
- * the way may be a symbolic link. The three root links of macOS are rewritten
- * to their targets first. Returns an fd or -1 with errno set (ELOOP for a link). */
-static int open_nofollow(const char *path)
+/* Open path read-only with no link on the way (a symlink, or on Windows a junction), a regular file
+ * at the end (os_file_open_read with OS_OPEN_NO_LINKS walks it from the root a component at a time).
+ * The three root links of macOS are rewritten to their targets first, since they are links. */
+static OsError open_nolinks(const char *path, OsFile *f)
 {
-    char buf[SRC_MAX_PATH + 16];
+#ifndef _WIN32
     while (path[0] == '/' && path[1] == '/') path++;   /* "//tmp/x" is "/tmp/x" */
-    const char *p = path;
+#endif
+#ifdef __APPLE__
+    char buf[SRC_MAX_PATH + 16];
     static const char *const roots[] = { "/tmp", "/var", "/etc" };
     for (size_t i = 0; i < 3; i++) {
         size_t rl = strlen(roots[i]);
         if (strncmp(path, roots[i], rl) == 0 && (path[rl] == '/' || path[rl] == 0)) {
             snprintf(buf, sizeof buf, "/private%s", path);
-            p = buf;
+            path = buf;
             break;
         }
     }
-    char work[SRC_MAX_PATH + 16];
-    size_t n = strlen(p);
-    if (n >= sizeof work) { errno = ENAMETOOLONG; return -1; }
-    memcpy(work, p, n + 1);
-
-    int dir = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir < 0) return -1;
-    char *s = work;
-    for (;;) {
-        while (*s == '/') s++;
-        if (!*s) { close(dir); errno = EISDIR; return -1; }
-        char *e = s;
-        while (*e && *e != '/') e++;
-        char *rest = e;
-        while (*rest == '/') rest++;
-        bool last = *rest == 0;
-        *e = 0;
-        int fd;
-        if (last)
-            fd = openat(dir, s, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        else
-            fd = openat(dir, s, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        int saved = errno;
-        if (fd < 0 && !last && (saved == ENOTDIR || saved == ELOOP)) {
-            /* macOS answers ENOTDIR for a symbolic link with O_DIRECTORY|O_NOFOLLOW */
-            struct stat lst;
-            if (fstatat(dir, s, &lst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(lst.st_mode)) saved = ELOOP;
-        }
-        close(dir);
-        if (fd < 0) { errno = saved; return -1; }
-        if (last) return fd;
-        dir = fd;
-        s = rest;
-    }
+#endif
+    return os_file_open_read(path, OS_OPEN_NO_LINKS | OS_OPEN_REGULAR, f);
 }
 
 /* -------------------------------------------------------------- sanitise */
@@ -214,32 +195,24 @@ SourceStatus source_file_read(const char *path, SourceFile *out)
     memset(out, 0, sizeof *out);
     SourceStatus st = source_path_check(path);
     if (st != SRC_OK) return st;
-    int fd = open_nofollow(path);
-    if (fd < 0) {
-        switch (errno) {
-        case ENOENT: case ENOTDIR: return SRC_NOT_FOUND;
-        case ELOOP: case EACCES: case EPERM: case EISDIR: return SRC_DENIED;
+    OsFile f;
+    OsError e = open_nolinks(path, &f);
+    if (e != OS_OK) {
+        switch (e) {
+        case OS_ERR_NOT_FOUND: case OS_ERR_NOT_DIR: return SRC_NOT_FOUND;
+        case OS_ERR_LINK: case OS_ERR_DENIED: case OS_ERR_NOT_FILE: return SRC_DENIED;
+        case OS_ERR_BAD_PATH: return SRC_BAD_PATH;
+        case OS_ERR_NO_MEMORY: return SRC_NO_MEMORY;
         default: return SRC_IO;
         }
     }
-    struct stat sb;
-    if (fstat(fd, &sb) != 0) { close(fd); return SRC_IO; }
-    if (!S_ISREG(sb.st_mode)) { close(fd); return SRC_DENIED; }
     char *buf = malloc((size_t)SRC_MAX_BYTES + 2);
-    if (!buf) { close(fd); return SRC_NO_MEMORY; }
+    if (!buf) { os_file_close(&f); return SRC_NO_MEMORY; }
     size_t got = 0;
-    while (got < (size_t)SRC_MAX_BYTES + 1) {
-        ssize_t r = read(fd, buf + got, (size_t)SRC_MAX_BYTES + 1 - got);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            close(fd);
-            return SRC_IO;
-        }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    close(fd);
+    /* up to one byte more than the cap, to tell "exactly the cap" from "cut" */
+    e = os_file_read_at(f, buf, (size_t)SRC_MAX_BYTES + 1, 0, &got);
+    os_file_close(&f);
+    if (e != OS_OK) { free(buf); return SRC_IO; }
     bool trunc = got > (size_t)SRC_MAX_BYTES;
     if (trunc) got = SRC_MAX_BYTES;
     char *small = realloc(buf, got + 1);   /* give back the 4 MiB a small file did not use */

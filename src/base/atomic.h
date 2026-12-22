@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* The few atomic operations the session store needs to publish data from one
- * writer thread to readers on other threads (plan 4.7). C99 has no
+ * writer thread to readers on other threads. C99 has no
  * <stdatomic.h>, so these wrap the compiler's builtins. GCC and Clang use the
  * __atomic builtins, which ThreadSanitizer understands. MSVC on arm64 uses
  * the load-acquire and store-release instructions (__ldar, __stlr); MSVC on

@@ -1,8 +1,8 @@
-/* kd_buf batches to plan 4.6 events (T1e). See decode.h for what is emitted
+/* kd_buf batches to stream events (events.h). See decode.h for what is emitted
  * and the contract with the backend.
  *
  * Event layouts, all from the spike (tools/spike/kperf_spike.c handle_event)
- * and the R1/R2 reports:
+ * and docs/research/kdebug-lifecycle.md and kdebug-interrupts-dyld.md:
  * - PERF_GENERIC start: arg1 what was sampled, arg2 action id
  *   (osfmk/kperf/action.c kperf_sample_internal).
  * - CS_UHDR: arg1 flags, arg2 user frames including the fixup value (the link
@@ -15,11 +15,11 @@
  * - MACH_MAKE_RUNNABLE: arg1 woken tid, logged by the waker
  *   (osfmk/kern/sched_prim.c thread_go).
  * - DBG_MACH_EXCP_INTR START/END bracket interrupt handling on the record's
- *   CPU (osfmk/arm64/sleh.c), R2.
+ *   CPU (osfmk/arm64/sleh.c).
  * - TRACE_DATA_NEWTHREAD arg1 tid, arg2 pid; EXEC arg1 pid, arg5 new tid;
- *   THREAD_TERMINATE arg1 tid (osfmk/kern/thread.c, bsd/kern/kern_exec.c), R1.
+ *   THREAD_TERMINATE arg1 tid (osfmk/kern/thread.c, bsd/kern/kern_exec.c).
  * - TRACE_LOST_EVENTS arg1 1 = one CPU's gap (the record's cpuid), 0 = wrap
- *   (bsd/kern/kdebug.c), R1. */
+ *   (bsd/kern/kdebug.c). */
 #include "capture/macos/decode.h"
 
 #include <stdbool.h>
@@ -49,16 +49,16 @@ struct DThread {
     uint32_t pid;         /* 0 unknown */
     bool     fresh;       /* created in the stream, no wait seen yet */
     bool     lz_valid;
-    bool     lz_seen;     /* a wait record was accepted (R5) */
-    bool     out_since_lz;/* it logged a switch-out since then (R5) */
-    bool     lz_skip;     /* a duplicate wait record was dropped: its stack follows (R5) */
+    bool     lz_seen;     /* a wait record was accepted */
+    bool     out_since_lz;/* it logged a switch-out since then */
+    bool     lz_skip;     /* a duplicate wait record was dropped: its stack follows */
     bool     swallow;     /* the stack being assembled is that one */
     bool     lz_unknown;  /* that wait's duration is meaningless */
     /* the stack being assembled; it owns the ring slot at `slot` */
     uint8_t  st;
     uint32_t slot;
     uint32_t user, total, got;
-    /* lifecycle (T1f) */
+    /* lifecycle */
     uint8_t  tf;          /* TF_* */
     uint8_t  name_len;    /* bytes of name assembled so far */
     char     name[THREAD_NAME_MAX];
@@ -72,7 +72,7 @@ struct DThread {
 #define TF_GUESSED   0x10u /* pid taken from a kperf stack, not from the kernel */
 #define TF_CHECK     0x20u /* runs an exec's new image whose set-id check waits for it */
 
-/* A process, for every pid seen in a thread's records (R1: a child is a pid
+/* A process, for every pid seen in a thread's records (a child is a pid
  * with no live thread and an unseen unique id). Never freed; pids are reused
  * in place. */
 typedef struct DProc DProc;
@@ -100,8 +100,8 @@ struct DProc {
 /* Records held back while an earlier stack is unfinished. A byte ring of
  * slots; a slot is a header and one record. A pending slot is a sample being
  * assembled in place, reserved at full size. */
-enum { SLOT_READY, SLOT_PENDING, SLOT_DEAD, SLOT_HELD /* an exec's place for the on-disk dyld (T1h) */,
-       SLOT_CHECK /* an exec's place for its PROCESS_EXEC or exclusion, until the set-id check (T1f) */ };
+enum { SLOT_READY, SLOT_PENDING, SLOT_DEAD, SLOT_HELD /* an exec's place for the on-disk dyld */,
+       SLOT_CHECK /* an exec's place for its PROCESS_EXEC or exclusion, until the set-id check */ };
 
 typedef struct {
     uint32_t len;     /* whole slot, header included, multiple of 8 */
@@ -122,9 +122,9 @@ struct Decoder {
     uint8_t     *ring;
     uint32_t     cap, head, tail, used, wrap_at;
     uint8_t      in_intr[CPUS_MAX];
-    DyldState   *dyld;      /* module events (T1h, decode_dyld.c) */
+    DyldState   *dyld;      /* module events (decode_dyld.c) */
     uint32_t     hold_seq;  /* SLOT_HELD ids, in Slot.tid */
-    DProc      **procs;     /* lifecycle (T1f): PROC_BUCKETS chains */
+    DProc      **procs;     /* lifecycle: PROC_BUCKETS chains */
     bool         seeded;    /* decode_seed_done was called */
     uint32_t     ended;     /* decode_ended's answer */
     uint32_t     checking;  /* processes with an exec check pending */
@@ -180,7 +180,7 @@ static DProc *proc_make(Decoder *d, uint32_t pid)
 }
 
 /* A thread of a traced process that is not excluded: its samples, switches
- * and wake-ups are forwarded (T1f). */
+ * and wake-ups are forwarded. */
 static bool is_target(const Decoder *d, const DThread *t)
 {
     if (!t || !t->pid || (t->tf & (TF_PENDING | TF_GONE))) return false;
@@ -193,7 +193,7 @@ static uint32_t pid_of(const DThread *t)
     return t ? t->pid : 0;
 }
 
-/* The pid sent for a thread of any process; 0 for an excluded one (T1f). */
+/* The pid sent for a thread of any process; 0 for an excluded one. */
 static uint32_t wire_pid(const Decoder *d, const DThread *t)
 {
     if (!t || !t->pid) return 0;
@@ -284,7 +284,7 @@ static void ring_pop(Decoder *d, const DecodeSink *sink)
         s->state = SLOT_DEAD;
         dyld_hold_expired(d->dyld, s->tid);
     }
-    if (s->state == SLOT_CHECK) s->state = SLOT_DEAD; /* T1f: the check then puts its record */
+    if (s->state == SLOT_CHECK) s->state = SLOT_DEAD; /* the check then puts its record */
     if (s->state == SLOT_READY) emit(d, (RecordHeader *)(void *)(s + 1), sink);
     d->used -= s->len;
     d->head += s->len;
@@ -372,7 +372,7 @@ static void kill_all_pending(Decoder *d)
     }
 }
 
-/* ------------------------------------------------- module events (T1h) */
+/* ------------------------------------------------- module events */
 
 /* decode_dyld.c's view of the ring: put a record, hold a place (a SLOT_HELD
  * slot, id in Slot.tid, holding later records like a pending stack), fill it. */
@@ -466,12 +466,12 @@ static void stack_open(Decoder *d, DThread *t, uint64_t time_ns, uint32_t cpu, S
  * without the null that ends the walk, pointer-auth bits stripped. */
 static void stack_finish(Decoder *d, DThread *t)
 {
-    if (!is_target(d, t)) { /* T1f: not traced (or kperf's filter let it through) */
+    if (!is_target(d, t)) { /* not traced (or kperf's filter let it through) */
         d->stats.samples_filtered++;
         thread_kill(d, t);
         return;
     }
-    if (t->swallow) { /* the stack of a dropped duplicate wait record (R5) */
+    if (t->swallow) { /* the stack of a dropped duplicate wait record */
         thread_kill(d, t);
         return;
     }
@@ -516,7 +516,7 @@ static void on_lz_wait(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
 {
     DThread *t = thread_find(d, ev->arg5, true);
     if (!t) return;
-    /* R5: xnu logs a second wait record when a thread is re-selected onto
+    /* Xnu logs a second wait record when a thread is re-selected onto
      * itself; a thread with no switch-out since its previous one did not wait.
      * Not decided by comparing wait values (legitimate pairs match to the tick). */
     if (t->lz_seen && !t->out_since_lz && t->lz_epoch == d->epoch) {
@@ -529,8 +529,8 @@ static void on_lz_wait(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
     t->lz_seen = true;
     t->out_since_lz = false;
     t->lz_skip = false;
-    /* A new thread's first wait runs from tick 0 (about the uptime): plan
-     * 5.4.2. Also refuse any wait that began before the thread existed. */
+    /* A new thread's first wait runs from tick 0 (about the uptime):
+     * discard its duration. Also refuse any wait that began before the thread existed. */
     t->lz_unknown = t->fresh || ev->arg1 >= ev->timestamp || (t->created && ev->timestamp - ev->arg1 < t->created);
     t->fresh = false;
     t->lz_time = ev->timestamp;
@@ -585,7 +585,7 @@ static void on_header(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
         stack_open(d, t, to_ns(d, ev->timestamp), ev->cpuid, SAMPLE_ON_CPU, 0, false, ST_AWAIT_HDR, sink);
     }
     /* kperf samples only the target's pid, but anyone can log a CS_UHDR:
-     * believed only for an attach with no thread map (T1f) */
+     * believed only for an attach with no thread map */
     if (!t->pid && d->cfg.mode != CAPTURE_LAUNCHED && !d->seeded) {
         t->pid = d->cfg.pid;
         t->tf |= TF_GUESSED;
@@ -611,7 +611,7 @@ static void on_data(Decoder *d, const KdBuf *ev)
 
 static void on_switch(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
 {
-    if (ev->cpuid < CPUS_MAX) d->in_intr[ev->cpuid] = 0; /* no switch inside a handler (R2) */
+    if (ev->cpuid < CPUS_MAX) d->in_intr[ev->cpuid] = 0; /* no switch inside a handler */
     DThread *out = thread_find(d, ev->arg5, false);
     DThread *in = thread_find(d, ev->arg2, false);
     if (out) {
@@ -664,7 +664,7 @@ static void on_lost(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
     d->epoch++;
     kill_all_pending(d);
     dyld_lost(d->dyld);
-    lost_recheck(d, to_ns(d, ev->timestamp), sink); /* T1f: an exec may be in the gap */
+    lost_recheck(d, to_ns(d, ev->timestamp), sink); /* an exec may be in the gap */
     bool one_cpu = ev->arg1 == 1;
     if (one_cpu && ev->cpuid < CPUS_MAX) d->in_intr[ev->cpuid] = 0;
     else if (!one_cpu) memset(d->in_intr, 0, sizeof d->in_intr);
@@ -678,7 +678,7 @@ static void on_lost(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
     put(d, &e.h, sink);
 }
 
-/* ------------------------------------------------------ lifecycle (T1f) */
+/* ------------------------------------------------------ lifecycle */
 
 static void put_thread_event(Decoder *d, uint16_t type, uint64_t time_ns, const DThread *t, const DecodeSink *sink)
 {
@@ -712,7 +712,7 @@ static void update_ended(Decoder *d)
     d->ended = STOP_TARGET_EXITED;
 }
 
-/* Fails closed (plan 4.6 "Set-id processes are never forwarded"): true only
+/* Fails closed: true only
  * when the live process reads as the user's, not set-id tainted, and is the
  * process the stream names (same unique id). */
 static bool proc_belongs(const Decoder *d, const DProc *p, KdProcInfo *info)
@@ -879,7 +879,7 @@ static void proc_restart(Decoder *d, DProc *p, const DecodeSink *sink)
 }
 
 /* NEWTHREAD: arg1 tid, arg2 pid (0 without a proc), arg3 1 for an exec copy,
- * arg4 unique id; logged by the creating thread (arg5). R1 section 3. */
+ * arg4 unique id; logged by the creating thread (arg5). kdebug-lifecycle.md section 3. */
 static void on_new_thread(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
 {
     DThread *t = thread_find(d, ev->arg1, true);
@@ -926,7 +926,7 @@ static void on_new_thread(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
         put(d, &e.h, sink);
         DyldCtx c = { d, sink };
         DyldOut o = dyld_out(&c);
-        dyld_fork(d->dyld, by->pid, pid, now, &o); /* the inherited images (T1h) */
+        dyld_fork(d->dyld, by->pid, pid, now, &o); /* the inherited images */
     }
     if (!exec_copy && is_target(d, t)) {
         t->tf |= TF_ANNOUNCED;
@@ -986,8 +986,8 @@ static void on_exec(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
     p->check_slot = check_hold(d, now, sink);
 }
 
-/* THREAD_TERMINATE arg1: logged after the thread's last switch-out (R1; seen
- * in the T1c recordings), so that switch has already been sent. */
+/* THREAD_TERMINATE arg1: logged after the thread's last switch-out (seen
+ * in the recorded traces), so that switch has already been sent. */
 static void on_terminate(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
 {
     uint64_t tid = ev->arg1;
@@ -1088,10 +1088,10 @@ static bool life_init(Decoder *d)
     return true;
 }
 
-/* Whose module events are forwarded (plan 4.6 "What is forwarded"). */
+/* Whose module events are forwarded. */
 static bool dyld_pid_traced(const Decoder *d, uint32_t pid)
 {
-    const DProc *p = pid ? proc_get(d, pid) : NULL; /* T1f: the target and followed children */
+    const DProc *p = pid ? proc_get(d, pid) : NULL; /* the target and followed children */
     return p && p->traced && !p->excluded && !p->exited;
 }
 
@@ -1115,7 +1115,7 @@ static void on_dyld_exec(Decoder *d, uint32_t pid, uint64_t ticks, const DecodeS
 
 static void decode_one(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
 {
-    if (d->checking) check_trigger(d, ev, sink); /* T1f: an exec's set-id check, first */
+    if (d->checking) check_trigger(d, ev, sink); /* an exec's set-id check, first */
     if (dyld_wants(ev->debugid)) {
         on_dyld(d, ev, sink);
         return;
@@ -1157,7 +1157,7 @@ static void decode_one(Decoder *d, const KdBuf *ev, const DecodeSink *sink)
     case KD_EV_NEWTHREAD: on_new_thread(d, ev, sink); break;
     case KD_EV_EXEC:
         on_exec(d, ev, sink);
-        on_dyld_exec(d, (uint32_t)ev->arg1, ev->timestamp, sink); /* keep last (T1h) */
+        on_dyld_exec(d, (uint32_t)ev->arg1, ev->timestamp, sink); /* keep last */
         break;
     case KD_EV_THREAD_TERM: on_terminate(d, ev, sink); break;
     case KD_EV_PROC_EXIT: on_proc_exit(d, ev, sink); break;
@@ -1236,7 +1236,7 @@ void decode_insert(Decoder *d, const RecordHeader *rec, const DecodeSink *sink)
 
 void decode_flush(Decoder *d, const DecodeSink *sink)
 {
-    if (d->checking) check_expire(d, UINT64_MAX, sink); /* T1f: never seen running: fail closed */
+    if (d->checking) check_expire(d, UINT64_MAX, sink); /* never seen running: fail closed */
     ring_release(d, sink, true);
 }
 
@@ -1252,7 +1252,6 @@ void decode_stats(const Decoder *d, DecodeStats *out)
     *out = d->stats;
 }
 
-/* T1f */
 void decode_seed_thread(Decoder *d, uint64_t tid, uint32_t pid, uint64_t time_ns, const DecodeSink *sink)
 {
     DThread *t = thread_find(d, tid, true);

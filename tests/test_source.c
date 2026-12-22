@@ -1,14 +1,14 @@
-/* Source view logic (T4i): path checks, bounded and sanitised reads, the line
+/* Source view logic: path checks, bounded and sanitised reads, the line
  * heat, mapping hits to lines, and the background file cache. */
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "base/arena.h"
+#include "base/os_file.h"
+#include "base/os_path.h"
+#include "base/os_thread.h"
+#include "test_env.h"
 #include "session/session.h"
 #include "ui/source_cache.h"
 #include "ui/source_file.h"
@@ -17,10 +17,29 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "test_source: %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
+/* Absolute paths in the checks below are written "/a/b"; Windows needs a drive in front. */
+#ifdef _WIN32
+#define ABS "C:"
+#else
+#define ABS ""
+#endif
+
 static void put_file(const char *path, const void *data, size_t n)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0) { if (n) (void)!write(fd, data, n); close(fd); }
+    (void)os_file_write_atomic(path, data, n);
+}
+
+/* A directory link at path to target: a symlink, or on Windows without the right to make one, a junction. */
+static bool make_dir_link(const char *target, const char *path)
+{
+    if (os_symlink(target, path, true) == OS_OK) return true;
+#ifdef _WIN32
+    char cmd[700];
+    snprintf(cmd, sizeof cmd, "mklink /J \"%s\" \"%s\" > NUL", path, target);
+    return system(cmd) == 0;
+#else
+    return false;
+#endif
 }
 
 static bool line_is(const SourceFile *f, uint32_t n, const char *want)
@@ -81,21 +100,38 @@ int test_source(void)
     fails = 0;
 
     /* ---- paths ---- */
-    CHECK(source_path_check("/a/b/c.c") == SRC_OK);
-    CHECK(source_path_check("/a/b/c.CPP") == SRC_OK);
-    CHECK(source_path_check("/a/b/c.h") == SRC_OK);
+    CHECK(source_path_check(ABS "/a/b/c.c") == SRC_OK);
+    CHECK(source_path_check(ABS "/a/b/c.CPP") == SRC_OK);
+    CHECK(source_path_check(ABS "/a/b/c.h") == SRC_OK);
     CHECK(source_path_check("a/b.c") == SRC_BAD_PATH);
     CHECK(source_path_check("") == SRC_BAD_PATH);
     CHECK(source_path_check(NULL) == SRC_BAD_PATH);
-    CHECK(source_path_check("/a/../etc/x.c") == SRC_BAD_PATH);
-    CHECK(source_path_check("/a/./x.c") == SRC_BAD_PATH);
-    CHECK(source_path_check("/etc/passwd") == SRC_BAD_PATH);      /* no source extension */
-    CHECK(source_path_check("/a/b/") == SRC_BAD_PATH);
-    CHECK(source_path_check("/a/b\n.c") == SRC_BAD_PATH);
+    CHECK(source_path_check(ABS "/a/../etc/x.c") == SRC_BAD_PATH);
+    CHECK(source_path_check(ABS "/a/./x.c") == SRC_BAD_PATH);
+    CHECK(source_path_check(ABS "/etc/passwd") == SRC_BAD_PATH);      /* no source extension */
+    CHECK(source_path_check(ABS "/a/b/") == SRC_BAD_PATH);
+    CHECK(source_path_check(ABS "/a/b\n.c") == SRC_BAD_PATH);
+#ifdef _WIN32
+    CHECK(source_path_check("C:\\a\\b\\c.c") == SRC_OK);
+    CHECK(source_path_check("C:\\a\\..\\b.c") == SRC_BAD_PATH);
+    CHECK(source_path_check("C:\\a\\.\\b.c") == SRC_BAD_PATH);
+    CHECK(source_path_check("\\a\\b.c") == SRC_BAD_PATH);              /* no drive */
+    CHECK(source_path_check("\\\\server\\share\\b.c") == SRC_BAD_PATH); /* UNC: no network access */
+    CHECK(source_path_check("//server/share/b.c") == SRC_BAD_PATH);
+    CHECK(source_path_check("\\\\?\\C:\\a\\b.c") == SRC_BAD_PATH);     /* device and verbatim prefixes */
+    CHECK(source_path_check("\\\\.\\C:\\a\\b.c") == SRC_BAD_PATH);
+    CHECK(source_path_check("\\\\?\\UNC\\server\\share\\b.c") == SRC_BAD_PATH);
+    CHECK(source_path_check("c:/a/b.c") == SRC_OK);
+    CHECK(source_path_check("C:a\\b.c") == SRC_BAD_PATH);              /* drive-relative */
+    CHECK(source_path_check("C:\\a\\b.c:stream") == SRC_BAD_PATH);     /* an alternate data stream */
+    CHECK(source_path_check("C:\\a\\b?.c") == SRC_BAD_PATH);
+#else
+    CHECK(source_path_check("/a\\b/c.c") == SRC_OK);                   /* a backslash is a name character here */
+#endif
     {
         char longp[SRC_MAX_PATH + 8];
         memset(longp, 'a', sizeof longp);
-        longp[0] = '/';
+        memcpy(longp, ABS "/", strlen(ABS "/"));
         memcpy(longp + sizeof longp - 4, ".c", 3);
         CHECK(source_path_check(longp) == SRC_BAD_PATH);
     }
@@ -138,49 +174,55 @@ int test_source(void)
     }
 
     /* ---- files ---- */
-    char dir[] = "/tmp/t4i_XXXXXX";
-    CHECK(mkdtemp(dir) != NULL);
-    char p1[256], p2[256], p3[256], pl[256], pd[256], pf[256], sub[256], pin[256];
-    snprintf(p1, sizeof p1, "%s/a.c", dir);
+    char dir[256];
+    CHECK(os_temp_dir("t4i_", dir, sizeof dir) == OS_OK);
+    char p1[300], p2[300], p3[300], pl[300], pd[300], pf[300], sub[300], pin[300];
+    snprintf(p1, sizeof p1, "%s%sa.c", dir, OS_PATH_SEP_STR);
     put_file(p1, "int main(void)\n{\n\treturn 0;\n}\n", 30);
     CHECK(source_file_read(p1, &f) == SRC_OK && f.lines == 4 && line_is(&f, 3, "\treturn 0;"));
     source_file_free(&f);
-    snprintf(p2, sizeof p2, "%s/missing.c", dir);
+    snprintf(p2, sizeof p2, "%s%smissing.c", dir, OS_PATH_SEP_STR);
     CHECK(source_file_read(p2, &f) == SRC_NOT_FOUND && f.text == NULL);
-    snprintf(pl, sizeof pl, "%s/link.c", dir);
-    CHECK(symlink(p1, pl) == 0);
-    CHECK(source_file_read(pl, &f) == SRC_DENIED);                  /* a link as the last component */
-    snprintf(sub, sizeof sub, "%s/sub", dir);
-    CHECK(mkdir(sub, 0700) == 0);
-    snprintf(pin, sizeof pin, "%s/sub/in.c", dir);
+    snprintf(pl, sizeof pl, "%s%slink.c", dir, OS_PATH_SEP_STR);
+    bool have_flink = os_symlink(p1, pl, false) == OS_OK;   /* Windows needs Developer Mode or a privilege */
+    if (have_flink) CHECK(source_file_read(pl, &f) == SRC_DENIED);       /* a link as the last component */
+    else fprintf(stderr, "test_source: no file symlinks here, link.c check skipped\n");
+    snprintf(sub, sizeof sub, "%s%ssub", dir, OS_PATH_SEP_STR);
+    CHECK(os_mkdir(sub) == OS_OK);
+    snprintf(pin, sizeof pin, "%s%ssub%sin.c", dir, OS_PATH_SEP_STR, OS_PATH_SEP_STR);
     put_file(pin, "x\n", 2);
-    snprintf(pd, sizeof pd, "%s/dlink", dir);
-    CHECK(symlink(sub, pd) == 0);
-    snprintf(p3, sizeof p3, "%s/dlink/in.c", dir);
-    CHECK(source_file_read(p3, &f) == SRC_DENIED);                  /* a link in the middle */
+    snprintf(pd, sizeof pd, "%s%sdlink", dir, OS_PATH_SEP_STR);
+    bool have_dlink = make_dir_link(sub, pd);                 /* a symlink or a junction */
+    CHECK(have_dlink);
+    snprintf(p3, sizeof p3, "%s%sdlink%sin.c", dir, OS_PATH_SEP_STR, OS_PATH_SEP_STR);
+    if (have_dlink) CHECK(source_file_read(p3, &f) == SRC_DENIED);       /* a link in the middle */
+#ifndef _WIN32
     {
-        char p4[300];
+        char p4[400];
         snprintf(p4, sizeof p4, "/%s", p3);
         CHECK(source_file_read(p4, &f) == SRC_DENIED);              /* the same with a doubled root slash */
         snprintf(p4, sizeof p4, "/%s", pin);
         CHECK(source_file_read(p4, &f) == SRC_OK);
         source_file_free(&f);
     }
+#endif
     CHECK(source_file_read(pin, &f) == SRC_OK);
     source_file_free(&f);
-    snprintf(pf, sizeof pf, "%s/fifo.c", dir);
-    if (mkfifo(pf, 0600) == 0) CHECK(source_file_read(pf, &f) == SRC_DENIED);   /* must not block */
+    snprintf(pf, sizeof pf, "%s%sfifo.c", dir, OS_PATH_SEP_STR);
+#ifndef _WIN32
+    if (test_mkfifo(pf)) CHECK(source_file_read(pf, &f) == SRC_DENIED);   /* must not block */
+#endif
     CHECK(source_file_read(sub, &f) != SRC_OK);                     /* a directory (no extension) */
     {
-        char dd[256];
-        snprintf(dd, sizeof dd, "%s/sub/d.c", dir);
-        CHECK(mkdir(dd, 0700) == 0);
+        char dd[400];
+        snprintf(dd, sizeof dd, "%s%ssub%sd.c", dir, OS_PATH_SEP_STR, OS_PATH_SEP_STR);
+        CHECK(os_mkdir(dd) == OS_OK);
         CHECK(source_file_read(dd, &f) != SRC_OK);                  /* a directory named like a source file */
-        rmdir(dd);
+        os_remove_dir(dd);
     }
     {   /* bigger than the cap: cut, flagged, still bounded */
-        char pb[256];
-        snprintf(pb, sizeof pb, "%s/big.c", dir);
+        char pb[300];
+        snprintf(pb, sizeof pb, "%s%sbig.c", dir, OS_PATH_SEP_STR);
         size_t n = (size_t)SRC_MAX_BYTES + 12345;
         char *big = malloc(n);
         memset(big, 'y', n);
@@ -190,7 +232,7 @@ int test_source(void)
         CHECK(source_file_read(pb, &f) == SRC_OK);
         CHECK(f.truncated && f.len == SRC_MAX_BYTES && f.lines > 1000);
         source_file_free(&f);
-        unlink(pb);
+        os_remove_file(pb);
     }
 
     /* ---- cache: loads in the background, finds the file, retries a failure ---- */
@@ -199,8 +241,7 @@ int test_source(void)
         SourceStatus cst;
         SourceCacheState cs = source_cache_get(p1, &cf, &cst);
         for (int i = 0; i < 400 && cs == SRC_CACHE_LOADING; i++) {
-            struct timespec ts = { 0, 5 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
+            os_sleep_ms(5);
             cs = source_cache_get(p1, &cf, &cst);
         }
         CHECK(cs == SRC_CACHE_READY && cf && cf->lines == 4);
@@ -210,14 +251,14 @@ int test_source(void)
         CHECK(cs == SRC_CACHE_FAILED && cst == SRC_BAD_PATH);       /* refused without a read */
         cs = source_cache_get(p2, &cf, &cst);
         for (int i = 0; i < 400 && cs == SRC_CACHE_LOADING; i++) {
-            struct timespec ts = { 0, 5 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
+            os_sleep_ms(5);
             cs = source_cache_get(p2, &cf, &cst);
         }
         CHECK(cs == SRC_CACHE_FAILED && cst == SRC_NOT_FOUND);
         source_cache_clear();
     }
-    unlink(p1); unlink(pl); unlink(pin); unlink(pf); unlink(pd); rmdir(sub); rmdir(dir);
+    os_remove_file(p1); os_remove_file(pl); os_remove_file(pin); os_remove_file(pf);
+    os_remove_file(pd); os_remove_dir(sub); os_remove_dir(dir);
 
     /* ---- scroll and column clamps ---- */
     CHECK(source_scroll_clamp(-5.0f, 1000, 100) == 0.0f);
@@ -277,7 +318,7 @@ int test_source(void)
         const SourceLine *l5 = source_heat_find(&h, 5), *l9 = source_heat_find(&h, 9);
         CHECK(l5 && l5->self_ns == 3000000 && l5->total_ns == 7000000 && l5->self_samples == 3);
         CHECK(l9 && l9->self_ns == 2000000);
-        CHECK(g_last_flags[5] == 0);   /* 0x50: no self time, still looked up as a pc (T4l: offsets are pc-like) */
+        CHECK(g_last_flags[5] == 0);   /* 0x50: no self time, still looked up as a pc (offsets are pc-like) */
         CHECK(g_last_flags[1] == 0);   /* 0x10: a sampled pc */
         source_heat_collect(&h, &g_stub, &src, "/src/b.c");
         CHECK(h.n == 1 && source_heat_find(&h, 2) != NULL);

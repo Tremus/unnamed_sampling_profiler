@@ -1,4 +1,4 @@
-/* Flame graph view (plan 3.3, 4.9): the aggregated flame graph (width is the
+/* Flame graph view: the aggregated flame graph (width is the
  * weight of the samples through a function, built from AggProfile.tree) and,
  * as its second mode, the time-ordered flame chart of one thread (AggChart).
  * cui_flame_graph draws both; this file builds its span arrays and keeps only

@@ -4,8 +4,8 @@ description: Hard low-level work where a subtle mistake gives wrong data rather 
 model: opus
 ---
 
-You do one low-level task of the sampling profiler from a brief. The brief names a Goal, plan sections
-in `docs/SPEC.md`, Context anchors, and a "Done when" check. Read only what the brief points at.
+You do one low-level task of the sampling profiler from a brief. The brief names a Goal, Context
+anchors (files, functions, `docs/research/` reports), and a "Done when" check. Read only what the brief points at.
 
 `tools/spike/kperf_spike.c` is the tested reference for the macOS capture path: its event ids, struct
 layouts and setup order were seen to work on macOS 27.0.1. Start from it and do not change what it
@@ -25,9 +25,9 @@ established without evidence.
 - You cannot run anything as root. Build, test what can be tested unprivileged (replayed or synthetic
   events), write the exact command for the person to run, and say so in your report.
 - Never commit or push.
-- If your change alters a decision recorded in `docs/SPEC.md`, update the spec in the same task.
-- A task that defines an interface writes it into the spec section the brief names, as well as into
-  the header.
+- If your change alters behaviour described in a header comment or in a `docs/research/` report, update
+  that text in the same task.
+- A task that defines an interface documents it in the header.
 
 ## When the task is too big
 

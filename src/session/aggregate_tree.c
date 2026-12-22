@@ -1,4 +1,4 @@
-/* AggProfile (plan 4.7, T2d): the top-down call tree, the function table with
+/* AggProfile: the top-down call tree, the function table with
  * caller/callee edges and the bottom-up tree, for on-CPU or waiting samples.
  *
  * Fold: samples go to a leaf of the top-down tree (self time and count);
@@ -6,20 +6,20 @@
  * its chain once: tree totals, function totals (a function counts once per
  * chain, so recursion is not double counted), edges (once per caller/callee
  * pair) and the inverted tree. Changed leaves are kept in a dirty list, so an
- * incremental fold (T2g) costs the new samples and their chains, not the size
+ * incremental fold costs the new samples and their chains, not the size
  * of the tree. A fold that returns AGG_CANCELLED or AGG_NO_SPACE keeps the
  * leaves it has not pushed yet in the list; until a later fold pushes them,
- * the tree's self and total disagree (drop such a result, plan 4.7).
+ * the tree's self and total disagree (drop such a result).
  *
  * Session nodes (deduplicated stacks) map to their result tree node, so a
  * frame is resolved once per distinct stack node, not once per sample. With
  * QUERY_FOLD_STUBS the leaf is resolved per sample (the answer depends on the
  * sample's time) and not cached. So is a leaf whose caller is spliced in from
- * the link register (agg_splice, plan 5.4.1): the stack is then [parent
+ * the link register (agg_splice, docs/research/leaf-unwind.md): the stack is then [parent
  * chain..., lr, leaf], and lr counts for the module filter and the name search
  * like any frame.
  *
- * System libraries (T2f): with QUERY_HIDE_SYSTEM a frame whose key is in a
+ * System libraries: with QUERY_HIDE_SYSTEM a frame whose key is in a
  * system module (AggResolver.is_system) gets no tree level, so its self time
  * goes to the nearest shown caller (the process level at worst) and totals are
  * unchanged. With QUERY_COLLAPSE_SYSTEM only the outermost system frame of each
@@ -75,7 +75,7 @@ typedef struct {
     uint32_t  rate_hz;
     uint32_t  started;
     uint32_t *chain;       /* scratch: CHAIN_MAX session nodes */
-    AggSplice splice;      /* leaf-caller splice (plan 5.4.1) */
+    AggSplice splice;      /* leaf-caller splice */
 } Index;
 
 typedef struct {

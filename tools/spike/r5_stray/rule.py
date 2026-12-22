@@ -1,4 +1,4 @@
-# R5 probe (throwaway): test the rule "a PERF_LZ_WAITSAMPLE of a thread is spurious when the thread has not
+# Stray-wait probe (throwaway, docs/research/stray-wait-stacks.md): test the rule "a PERF_LZ_WAITSAMPLE of a thread is spurious when the thread has not
 # switched out (SCHED/STACK_HANDOFF logged by it with another thread incoming) since its previous LZ".
 # Compares with the duplicate-wait-value test of classify.py. usage: rule.py file.kdraw
 import sys,struct

@@ -3,7 +3,7 @@
 
 #include "ui/view.h"
 
-/* The filter bar (plan 3.4, 4.9; T4j): one row under the toolbar that edits the
+/* The filter bar: one row under the toolbar that edits the
  * shared query's search text, system-library mode, inlined-frames flag and its
  * thread, process and module lists. The on-CPU or waiting switch is the
  * toolbar's. Draw it once a frame outside any panel. */

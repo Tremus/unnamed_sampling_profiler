@@ -1,34 +1,80 @@
 /* Test runner. Tests are plain functions; a failed CHECK makes the run fail. */
+#include <stdbool.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "base/arena.h"
 
-int test_capture_headers(void); /* test_capture_headers.c, returns failed checks */
-int test_symbols_header(void);  /* test_symbols_header.c, returns failed checks */
-int test_fake_backend(void);   /* test_fake_backend.c, returns failed checks */
-int test_dwarf_line(void);     /* test_dwarf_line.c, returns failed checks */
-int test_session_header(void);  /* test_session_header.c, returns failed checks */
-int test_modules(void);         /* test_modules.c, returns failed checks */
-int test_macho(void);           /* test_macho.c, returns failed checks */
-int test_dsym(void);            /* test_dsym.c, returns failed checks */
-int test_shared_cache(void);   /* test_shared_cache.c, returns failed checks */
-int test_resolver(void);       /* test_resolver.c, returns failed checks */
-int test_ingest(void);          /* test_ingest.c, returns failed checks */
-int test_growth(void);          /* test_growth.c, returns failed checks */
-int test_aggregate_tree(void);  /* test_aggregate_tree.c, returns failed checks */
-int test_agg_filters(void);     /* test_agg_filters.c, returns failed checks */
-int test_agg_resolver(void);    /* test_agg_resolver.c, returns failed checks */
-int test_aggregate_time(void);  /* test_aggregate_time.c, returns failed checks */
-int test_agg_live(void);        /* test_agg_live.c, returns failed checks (T2g) */
-int test_unwind(void); int test_leaf_splice(void); /* test_unwind.c, test_leaf_splice.c (T3e) */
-int test_helper(void);          /* test_helper.c, returns failed checks */
+/* Each test returns its number of failed checks. The registration table is at the end of this file. */
+
+/* Portable. */
+int test_capture_headers(void); /* test_capture_headers.c */
+int test_symbols_header(void);  /* test_symbols_header.c */
+int test_module_key(void);      /* test_module_key.c */
+int test_os_headers(void);      /* test_os_headers.c */
+int test_fake_backend(void);    /* test_fake_backend.c */
+int test_dwarf_line(void);      /* test_dwarf_line.c */
+int test_session_header(void);  /* test_session_header.c */
+int test_modules(void);         /* test_modules.c */
+int test_ingest(void);          /* test_ingest.c */
+int test_growth(void);          /* test_growth.c */
+int test_aggregate_tree(void);  /* test_aggregate_tree.c */
+int test_agg_filters(void);     /* test_agg_filters.c */
+int test_agg_resolver(void);    /* test_agg_resolver.c */
+int test_aggregate_time(void);  /* test_aggregate_time.c */
+int test_agg_live(void);        /* test_agg_live.c */
+int test_bench(void);           /* test_bench.c */
+int test_leaf_splice(void);     /* test_leaf_splice.c */
+int test_feed(void);            /* test_feed.c */
+int test_rate_label(void);      /* test_rate_label.c */
+int test_fmt_ns(void);          /* test_fmt_ns.c */
+int test_flame_layout(void);    /* test_flame_layout.c */
+int test_view_state(void);      /* test_view_state.c */
+int test_t4c(void);             /* test_t4c.c */
+int test_launch_args(void);     /* test_launch_args.c */
+int test_recents(void);         /* test_recents.c */
+int test_waits_rank(void);      /* test_waits_rank.c */
+int test_source(void);          /* test_source.c */
+int test_filter(void);          /* test_filter.c */
+int test_sym_paths(void);       /* test_sym_paths.c */
+int test_selftest(void);        /* test_selftest.c */
+int test_transport(void);       /* test_transport.c */
+int test_etw_decode(void);      /* src/capture/windows/decode_test.c */
+
+int test_helper(void);          /* test_helper.c */
+int test_prof_dump(void);       /* test_prof_dump.c */
+#ifndef _WIN32
+int test_prof_report(void);     /* test_prof_report.c (replays a kdebug capture: macOS and POSIX only) */
+#endif
+
+int test_os(void);              /* test_os.c */
+int test_pe(void);              /* test_pe.c */
+int test_pdb(void);             /* test_pdb.c */
+#ifdef _WIN32
+int test_sym_fixture(void);    /* test_sym_fixture.c */
+int test_fmt_pe(void);          /* test_fmt_pe.c */
+int test_windows_proc(void);    /* src/capture/windows/win_proc_test.c */
+int test_etw_session(void);     /* src/capture/windows/etw_session_test.c */
+int test_windows_backend(void); /* src/capture/windows/windows_backend_test.c */
+#endif
+
+#ifdef __APPLE__
+int test_bundle(void);          /* test_bundle.c (bundles are macOS only) */
+int test_macho(void);          /* test_macho.c */
+int test_dsym(void);            /* test_dsym.c */
+int test_shared_cache(void);    /* test_shared_cache.c */
+int test_resolver(void);        /* test_resolver.c */
+int test_unwind(void);          /* test_unwind.c */
 int test_symcheck(void);        /* test_symcheck.c */
-int test_prof_report(void);     /* test_prof_report.c, returns failed checks */
-int test_prof_dump(void);       /* test_prof_dump.c, returns failed checks */
-int test_macos_capture(void);   /* src/capture/macos/macos_test.c, returns failed checks */
-int test_macos_decode(void);    /* src/capture/macos/decode_test.c, returns failed checks */
-int test_macos_dyld(void); int test_module_events(void); /* decode_dyld_test.c, test_module_events.c (T1h) */
+int test_macos_capture(void);   /* src/capture/macos/macos_test.c */
+int test_macos_decode(void);    /* src/capture/macos/decode_test.c */
+int test_macos_dyld(void);      /* src/capture/macos/decode_dyld_test.c */
+int test_module_events(void);   /* test_module_events.c */
+int test_macos_images(void);    /* src/capture/macos/mac_images_test.c */
+int test_macos_launch(void);    /* src/capture/macos/launch_test.c */
+int test_macos_proc_info(void); /* src/capture/macos/proc_info_test.c */
+#endif
 
 static int g_failures;
 
@@ -140,57 +186,114 @@ static void test_arena_reserve_failure(void) {
     arena_release(&a);
 }
 
-int main(void) {
+typedef struct TestEntry {
+    const char *name;
+    int (*fn)(void);
+} TestEntry;
+
+#define T(fn) { #fn, fn }
+
+/* The registration table: portable entries first, then one block per OS. */
+static const TestEntry g_tests[] = {
+    T(test_capture_headers),
+    T(test_symbols_header),
+    T(test_module_key),
+    T(test_os_headers),
+    T(test_os),
+    T(test_transport),
+    T(test_helper),
+    T(test_pe),
+    T(test_pdb),
+    T(test_fake_backend),
+    T(test_session_header),
+    T(test_dwarf_line),
+    T(test_modules),
+    T(test_ingest),
+    T(test_growth),
+    T(test_aggregate_tree),
+    T(test_agg_filters),
+    T(test_agg_resolver),
+    T(test_aggregate_time),
+    T(test_fmt_ns),
+    T(test_rate_label),
+    T(test_flame_layout),
+    T(test_view_state),
+    T(test_t4c),
+    T(test_recents),
+    T(test_launch_args),
+    T(test_waits_rank),
+    T(test_source),
+    T(test_filter),
+    T(test_sym_paths),
+    T(test_selftest),
+    T(test_etw_decode),
+    T(test_agg_live),
+    T(test_bench),
+    T(test_leaf_splice),
+    T(test_feed),
+    T(test_prof_dump),
+#ifndef _WIN32
+    T(test_prof_report),
+#endif
+#ifdef _WIN32
+    T(test_sym_fixture),
+    T(test_fmt_pe),
+    T(test_windows_proc),
+    T(test_etw_session),
+    T(test_windows_backend),
+#endif
+#ifdef __APPLE__
+    T(test_bundle),
+    T(test_macho),
+    T(test_dsym),
+    T(test_shared_cache),
+    T(test_resolver),
+    T(test_unwind),
+    T(test_macos_capture),
+    T(test_macos_decode),
+    T(test_macos_dyld),
+    T(test_module_events),
+    T(test_macos_images),
+    T(test_macos_launch),
+    T(test_macos_proc_info),
+    T(test_symcheck),
+#endif
+};
+
+/* prof_tests [name...]: only the named tests of the table (the arena checks
+ * always run); no names: all of them. */
+static bool wanted(const char *name, int argc, char **argv)
+{
+    if (argc < 2) return true;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], name)) return true;
+    return false;
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        size_t k = 0;
+        while (k < sizeof g_tests / sizeof g_tests[0] && strcmp(g_tests[k].name, argv[i])) k++;
+        if (k == sizeof g_tests / sizeof g_tests[0]) {
+            fprintf(stderr, "prof_tests: no test named %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    /* the fake's goldens assume no clamp (PROFILER_FAKE_TOP_RATE is for looking at the GUI) */
+#ifdef _WIN32
+    _putenv_s("PROFILER_FAKE_TOP_RATE", "");
+#else
+    unsetenv("PROFILER_FAKE_TOP_RATE");
+#endif
     test_sanity();
     test_arena_commit_growth();
     test_arena_chain();
     test_arena_oversize_keeps_spare();
     test_arena_reset();
     test_arena_reserve_failure();
-    g_failures += test_capture_headers();
-    g_failures += test_symbols_header();
-    g_failures += test_fake_backend();
-    g_failures += test_session_header();
-    g_failures += test_dwarf_line();
-    g_failures += test_modules();
-    g_failures += test_macho();
-    g_failures += test_dsym();
-    g_failures += test_shared_cache();
-    g_failures += test_resolver();
-    g_failures += test_ingest();
-    g_failures += test_growth();
-    g_failures += test_helper();
-    g_failures += test_prof_dump();
-    g_failures += test_prof_report();
-    g_failures += test_macos_capture();
-    g_failures += test_macos_decode();
-    g_failures += test_macos_dyld(); g_failures += test_module_events();
-#ifdef PROF_TEST_MAC_IMAGES
-    { int test_macos_images(void); g_failures += test_macos_images(); } /* src/capture/macos/mac_images_test.c (T1h) */
-    { int test_macos_launch(void); g_failures += test_macos_launch(); } /* src/capture/macos/launch_test.c (T1g; APPLE builds) */
-    { int test_macos_proc_info(void); g_failures += test_macos_proc_info(); } /* src/capture/macos/proc_info_test.c (T1f) */
-#endif
-    g_failures += test_aggregate_tree();
-    g_failures += test_agg_filters();
-    g_failures += test_agg_resolver();
-    g_failures += test_aggregate_time();
-    { int test_feed(void); g_failures += test_feed(); } /* test_feed.c (T4a) */
-    { int test_fmt_ns(void); g_failures += test_fmt_ns(); } /* test_fmt_ns.c (T4e) */
-    { int test_flame_layout(void); g_failures += test_flame_layout(); } /* test_flame_layout.c (T4g) */
-    { int test_view_state(void); g_failures += test_view_state(); } /* test_view_state.c (T4a) */
-    { int test_t4c(void); g_failures += test_t4c(); } /* test_t4c.c (T4c) */
-    { int test_recents(void); g_failures += test_recents(); } /* test_recents.c (T4b) */
-    { int test_bundle(void); g_failures += test_bundle(); } /* test_bundle.c (T4n) */
-    { int test_waits_rank(void); g_failures += test_waits_rank(); } /* test_waits_rank.c (T4h) */
-    { int test_source(void); g_failures += test_source(); } /* test_source.c (T4i) */
-    { int test_filter(void); g_failures += test_filter(); } /* test_filter.c (T4j) */
-    { int test_sym_paths(void); g_failures += test_sym_paths(); } /* test_sym_paths.c (T4k) */
-    { int test_selftest(void); g_failures += test_selftest(); } /* test_selftest.c (T5c) */
-    g_failures += test_agg_live(); { int test_bench(void); g_failures += test_bench(); } /* test_bench.c (T2v) */
-    g_failures += test_unwind(); g_failures += test_leaf_splice();
-#ifdef PROF_TEST_MAC_IMAGES
-    g_failures += test_symcheck(); /* tests/test_symcheck.c (T3v; APPLE builds) */
-#endif
+    for (size_t i = 0; i < sizeof g_tests / sizeof g_tests[0]; i++)
+        if (wanted(g_tests[i].name, argc, argv)) g_failures += g_tests[i].fn();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

@@ -9,7 +9,7 @@
  * the backend. */
 Backend *mac_backend_create(const KdSys *sys, BackendStatus *status);
 
-/* Start tracing pid: what attach does, and what launch (T1g) calls between
+/* Start tracing pid: what attach does, and what launch calls between
  * creating the held target and releasing it. Queues EVENT_CAPTURE_STARTED and
  * the start messages. On failure the trace state is as before and the backend
  * can be destroyed. */
@@ -17,7 +17,7 @@ BackendStatus mac_backend_start(Backend *b, const CaptureConfig *cfg, uint32_t p
 
 /* The process layer (mac_proc.h) the backend launches, watches and inspects
  * with; set before launch or attach. backend_create_native sets the real one.
- * Without one (mac_backend_create's default: the T1d tests and the selfcheck)
+ * Without one (mac_backend_create's default: the backend tests and the selfcheck)
  * launch is BACKEND_ERR_UNSUPPORTED, attach seeds nothing and watches no exit,
  * and an exec of the target fails the set-id check (closed). */
 struct MacProc;
@@ -27,9 +27,9 @@ void mac_backend_set_proc(Backend *b, const struct MacProc *proc);
  * when another tool had it (0 when unknown). For logs and the selfcheck. */
 void mac_backend_start_error(const Backend *b, const char **step, int *err, int *holder_pid);
 
-/* The selftest's forced loss (T5c): ask KERN_KDSETBUF for n events instead
+/* The selftest's forced loss: ask KERN_KDSETBUF for n events instead
  * of kds_buffer_events (0: the default again). The kernel rounds a small
- * request up to (ncpu + 16) * 4 * 2048 (R1, bsd/kern/kdebug.c). Set before
+ * request up to (ncpu + 16) * 4 * 2048 (bsd/kern/kdebug.c). Set before
  * launch or attach. Never used by a GUI capture. */
 void mac_backend_set_buffer_events(Backend *b, int n);
 

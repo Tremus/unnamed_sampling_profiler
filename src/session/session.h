@@ -12,7 +12,7 @@
 #include "symbols/symbols.h"
 
 /* The session store, the query, and the aggregate results the views read
- * (plan 4.3, 4.4, 4.7).
+ * 
  *
  * ---------------------------------------------------------------- threads
  *
@@ -145,7 +145,7 @@ static inline uint32_t seg_count(const SegArray *s)
 
 /* Writer: a zeroed slot at index pending, not yet visible to readers. NULL
  * when the arena cannot grow or the table is full; the caller stops the
- * capture (plan 4.3). */
+ * capture. */
 static inline void *seg_push(SegArray *s, Arena *a)
 {
     uint32_t i = s->pending;
@@ -260,7 +260,7 @@ typedef struct {
                                                inside it (SymLookup.module) */
 
 /* One mapping into one process over [load_ns, unload_ns). The same range may
- * hold another module later (plan 5.4.5), so a lookup needs a time. An exec
+ * hold another module later, so a lookup needs a time. An exec
  * or exit ends every module of the process at that time. The image itself
  * (path, UUID, system flag, names) is the Symbols instance's: sym is the id
  * add_module returned, shared by every mapping of one image. */
@@ -284,7 +284,7 @@ typedef struct {
 #define SESSION_NODE_TRUNCATED 0x0004u /* pseudo frame under the root: the stack was deeper
                                           than captured (SAMPLE_TRUNCATED) */
 
-/* The deduplicated call tree (plan 4.3). A stack is stored as its leaf node;
+/* The deduplicated call tree. A stack is stored as its leaf node;
  * parents lead outward to the process's root. Two frames share a node when
  * they have the same parent, address, SESSION_NODE_RETURN bit and module
  * instance. frames[0] of a sample (the pc) gets no RETURN bit; every outer
@@ -307,7 +307,7 @@ typedef struct {
 typedef struct {
     uint64_t time_ns;
     uint64_t lr;        /* link register at the sample, 0 if none. Kept so the
-                           frameless-leaf splice (plan 5.4.1) is done at
+                           frameless-leaf splice is done at
                            aggregation: see agg_splice */
     uint32_t node;      /* leaf */
     uint32_t thread;
@@ -398,7 +398,7 @@ typedef struct {
 } SessionCapture;
 
 /* Name of a process outside the target, by pid (an OS call; the stream sends
- * none, plan 4.6). Called on the ingest thread, once per external process.
+ * none). Called on the ingest thread, once per external process.
  * Writes up to cap bytes, no NUL needed; returns the length, 0 if unknown. */
 typedef uint32_t (*SessionProcessNameFn)(void *user, uint32_t pid, char *buf, uint32_t cap);
 
@@ -414,8 +414,8 @@ typedef struct {
     void                *user;
 } SessionEnv;
 
-typedef struct SessionIngest SessionIngest;           /* ingest-private (T2a) */
-typedef struct SessionModuleIndex SessionModuleIndex; /* ingest-private (T2b) */
+typedef struct SessionIngest SessionIngest;           /* ingest-private */
+typedef struct SessionModuleIndex SessionModuleIndex; /* ingest-private */
 
 /* One capture. A new launch or attach gets a new Session; clear keeps it. */
 typedef struct {
@@ -560,7 +560,7 @@ static inline void session_request_quit(Session *s)
 static inline bool session_quit_requested(const Session *s)
 { return atomic_load_acquire_u32(&s->quit_request) != 0; }
 
-/* Ingest thread only (T2a unless noted). */
+/* Ingest thread only (unless noted). */
 
 /* Reserve both arenas (reserve bytes each) and set up the tables. env is copied. */
 bool session_init(Session *s, size_t reserve, const SessionEnv *env);
@@ -568,7 +568,7 @@ bool session_init(Session *s, size_t reserve, const SessionEnv *env);
 void session_release(Session *s);
 /* Append one record of the event stream. Unpublished until session_publish.
  * False when an arena cannot grow: the caller stops the capture with
- * STOP_NO_SPACE and keeps the data (T2c). */
+ * STOP_NO_SPACE and keeps the data. */
 bool session_ingest(Session *s, const RecordHeader *rec);
 /* Publish all appended records: tables first (strings, processes, threads,
  * modules, each process's map_changes, nodes, messages), then wakeups,
@@ -577,7 +577,7 @@ bool session_ingest(Session *s, const RecordHeader *rec);
  * Then, if clear_request differs from epoch, session_clear. The ingest thread
  * calls this after each batch and at every wake without data. */
 void session_publish(Session *s);
-/* The periodic growth check (T2c): for each arena past 75% of its current
+/* The periodic growth check: for each arena past 75% of its current
  * block, reserve the next block now so the hot path never has to. False when a
  * reservation failed. session_publish runs it (when the capture is not
  * stopped) and ends the capture itself on failure; callers need not. */
@@ -595,10 +595,10 @@ void session_stop_no_space(Session *s);
  * thread's kept state survive. Append a SESSION_MARK_CLEARED (and PAUSED or
  * STOPPED when in effect) and each live thread's kept state as its first
  * transition, stamped one ns below the last event time so readers see them at
- * once, then publish the new epoch (T2c). */
+ * once, then publish the new epoch. */
 void session_clear(Session *s);
 
-/* Time-aware module map (T2b, src/session/modules.c). Ingest thread only.
+/* Time-aware module map (src/session/modules.c). Ingest thread only.
  * loaded registers the image with env.symbols->ops->add_module (path, UUID,
  * size, epoch = env.capture_id; SYM_DESC_SHARED_CACHE and
  * SESSION_MODULE_CACHE_REGION for an event with MODULE_SHARED_CACHE) and stores
@@ -610,7 +610,7 @@ void session_clear(Session *s);
  * Shared-cache repeat: a MODULE_SHARED_CACHE load for a process whose cache
  * region is still mapped returns that instance's index, adds no module and no
  * change, and is not a fresh load (its time is ignored).
- * Callers (T2a): process must be below processes.pending; event times must not
+ * Callers: process must be below processes.pending; event times must not
  * be below published_ns (clamp or order them first), since readers ignore
  * changes and loads they have already passed.
  *
@@ -636,7 +636,7 @@ typedef enum {
     QUERY_WAITING = 2  /* wait_samples, weight = overlap of the wait with the range */
 } QueryMode;
 
-/* QueryFlags (plan 3.4, 3.5) */
+/* QueryFlags */
 #define QUERY_HIDE_SYSTEM     0x0001u /* drop frames of system modules (AggResolver.is_system) */
 #define QUERY_COLLAPSE_SYSTEM 0x0002u /* keep the outermost system frame of each run, drop the rest */
 #define QUERY_FOLD_STUBS      0x0004u /* a leaf stub becomes its target function */
@@ -649,7 +649,7 @@ typedef enum {
  * resolver, so an image inside the shared cache, not the cache) is in
  * modules. An empty list means all. Lists are sorted. The name search keeps
  * whole samples whose stack has a shown function whose name contains it
- * (frames hidden or collapsed away are not searched, plan 4.7). The caller owns the arrays;
+ * (frames hidden or collapsed away are not searched). The caller owns the arrays;
  * builders copy them. */
 typedef struct {
     uint64_t         start_ns;
@@ -668,7 +668,7 @@ typedef struct {
 
 /* -------------------------------------------------- aggregate results */
 
-/* What a frame is grouped by (plan 4.8 "Function identity"). Comparable with
+/* What a frame is grouped by. Comparable with
  * memcmp across results: pointers are interned by the Symbols instance and
  * live as long as it; unused fields are zero. */
 
@@ -714,7 +714,7 @@ typedef struct {
  * images mapped in the sample's process at its time, in load order. Readers
  * get that list from Session.modules: the entries of that process with
  * load_ns <= time_ns < unload_ns, in index order, which is the order of the
- * module events, which backends send in dyld load order (plan 4.6). Flat and
+ * module events, which backends send in dyld load order. Flat and
  * weak lookups are best effort: a cache region stands at the position of its
  * first image, so how cache images interleave with the app's own frameworks
  * is not known. The resolver's ctx holds the Session for this. It caches
@@ -743,7 +743,7 @@ typedef struct {
     /* SymbolsOps.generation. */
     uint64_t (*generation)(void *ctx);
     /* Whether the caller of a leaf frame (a sampled pc, frame->offset not a
-     * return address) is only in the link register (plan 5.4.1):
+     * return address) is only in the link register:
      * SymbolsOps.leaf_state says SYM_LEAF_LINK. False while the module is
      * pending; results rebuild when the generation advances. NULL: never
      * (no splice). Builders call it through agg_splice, never directly. */
@@ -757,7 +757,7 @@ typedef struct {
     uint64_t (*image_offset)(void *ctx, const AggFrameRef *frame, uint32_t flags);
 } AggResolver;
 
-/* The leaf-caller splice (plan 5.4.1, docs/research/leaf-unwind.md). Stacks
+/* The leaf-caller splice (docs/research/leaf-unwind.md). Stacks
  * are stored as the frame-pointer walk gave them; every builder that walks a
  * sample's stack asks agg_splice whether to put the sample's link register
  * between the leaf and its parent, and if so descends [parent chain..., lr
@@ -839,7 +839,7 @@ static inline void *agg_slot_offer(AggSlot *slot, void *result)
 static inline void *agg_slot_take(AggSlot *slot)
 { return atomic_exchange_ptr(&slot->pending, NULL); }
 
-/* -- profile: call tree, functions, caller/callee, flame graph (T2d) -- */
+/* -- profile: call tree, functions, caller/callee, flame graph -- */
 
 /* Node of a top-down or bottom-up tree. Siblings in creation order; views
  * sort. */
@@ -894,7 +894,7 @@ typedef struct {
     void     *index;        /* builder-private lookups, in h.arena */
 } AggProfile;
 
-/* -- waits table (T2e) -- */
+/* -- waits table -- */
 
 /* Who ended the waits of one row. thread SESSION_NONE with process
  * SESSION_NONE: unknown waker. thread SESSION_NONE with a process: a wake-up
@@ -932,7 +932,7 @@ typedef struct {
     void     *index;
 } AggWaits;
 
-/* -- flame chart (T2e) -- */
+/* -- flame chart -- */
 
 /* One function call inferred from consecutive samples of one thread. On-CPU:
  * from its first sample to its last plus one period. Waiting: the wait
@@ -954,7 +954,7 @@ typedef struct {
     void     *index;
 } AggChart;
 
-/* -- timeline lanes and CPU usage (T2e) -- */
+/* -- timeline lanes and CPU usage -- */
 
 #define AGG_LANE_MIXED 4u      /* a span shorter than a pixel merged with others */
 
@@ -1002,7 +1002,7 @@ typedef struct {
     AggCpuSeries cpu;          /* width_px buckets */
 } AggTimeline;
 
-/* -- source lines of one function (T4l, src/session/aggregate_source.c) -- */
+/* -- source lines of one function (src/session/aggregate_source.c) -- */
 
 /* One address of the function. offset is from the header of func.module (the
  * image inside a shared cache) and is pc-like: a return address is stored
@@ -1036,7 +1036,7 @@ typedef struct {
 /* Builders. create makes a result in a new arena of AGG_ARENA_RESERVE (NULL
  * when it cannot be reserved) and copies the query; fold adds every sample of
  * the query from h.folded up to upto (a full build is create then one fold;
- * incremental folding, T2g, calls fold again with a newer snapshot); release
+ * incremental folding, agg_live.c, calls fold again with a newer snapshot); release
  * copies h.arena out, then releases it. Each result is used by one thread at
  * a time, under the rules at the top of this file.
  *

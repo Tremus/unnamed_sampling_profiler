@@ -1,4 +1,4 @@
-/* R2 throwaway: print this process's shared-cache base and UUID.
+/* Throwaway (docs/research/kdebug-interrupts-dyld.md): print this process's shared-cache base and UUID.
  * dyld_priv.h is not in the SDK, so the two exported symbols are declared here. */
 #include <stdbool.h>
 #include <stdio.h>

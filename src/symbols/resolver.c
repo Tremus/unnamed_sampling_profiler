@@ -1,6 +1,6 @@
-/* The real symbols.h implementation (plan 3.5, 4.8): ties the Mach-O reader
- * (macho.c), the dSYM reader (dsym.c) and the shared cache reader
- * (shared_cache.c) together behind a lookup that never waits for a file.
+/* The real symbols.h implementation: ties the image formats
+ * (image_format.h: Mach-O with its dSYM and the shared cache in fmt_macho.c, PE with its PDB in fmt_pe.c)
+ * together behind a lookup that never waits for a file.
  *
  * Shape.
  *   - Module records live in fixed pages (Res.pages), found by id without a
@@ -12,41 +12,37 @@
  *     which trim (no lookup running then, by contract) or destroy frees.
  *   - Every string handed out is interned (Res.strs, str_lock) and lives until
  *     destroy. The worker interns names while it builds tables, including the
- *     dSYM's (dsym_map_strings), so lookups never intern.
+ *     debug information's (through ImgCtx), so lookups never intern.
  *   - The worker reads modules from a queue in order of demand (head = most
- *     recently asked). Only the worker touches files and SharedCache objects,
- *     so cache access is serialised by construction.
- *   - A shared cache region's tables list its images, each registered here as
- *     a module of its own (container = the region); an image's tables are
- *     copied out of the SharedCache when it is first asked for.
+ *     recently asked). Only the worker touches files and the formats' private
+ *     state (open shared caches), so that is serialised by construction.
+ *   - A region's tables (the shared cache) list its images, each registered
+ *     here as a module of its own (container = the region); an image's tables
+ *     are read out of the region when it is first asked for.
  *
  * Locks: reg_lock, q_lock and gen_lock may each take str_lock; reg_lock may be
  * held while taking q_lock or gen_lock; q_lock may be held while taking
  * gen_lock. Nothing takes reg_lock while holding q_lock. */
 #include "symbols/symbols.h"
 
-#include <dirent.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #include "base/arena.h"
 #include "base/atomic.h"
-#include "symbols/dsym.h"
-#include "symbols/macho.h"
+#include "base/os_file.h"
+#include "base/os_path.h"
+#include "base/os_thread.h"
+#include "symbols/image_format.h"
 #include "symbols/resolver_test.h"
-#include "symbols/shared_cache.h"
-#include "symbols/unwind.h"
 
 #define MOD_PAGE_SHIFT  10u
 #define MOD_PAGE        (1u << MOD_PAGE_SHIFT)
 #define MOD_PAGES       16384u              /* 16M module ids */
 #define MAX_PATHS       256u
-#define MAX_CACHES      16u
-#define MAX_INDEX       (1u << 20)          /* dSYM files indexed from search paths */
+#define MAX_INDEX       (1u << 20)          /* debug files indexed from search paths */
 #define IMPORT_DEPTH    8u
 #define IMPORT_REQUESTS 16u                 /* images queued by one resolve_import */
 #define TABLES_RESERVE  ((size_t)4 << 20)   /* first block; arenas chain beyond */
@@ -68,58 +64,20 @@ static uint32_t istr_len(const char *p)
 
 /* ----------------------------------------------------------------- tables */
 
-typedef struct {
-    uint64_t    start, size;        /* size 0 = unknown */
-    const char *name;               /* interned, never NULL */
-    const char *stub_target;        /* stubs only */
-    const char *stub_library;       /* stubs only */
-    uint32_t    flags;              /* SYM_FRAME_SYNTHETIC, SYM_FRAME_STUB */
-    uint32_t    stub_kind;          /* SymLibraryKind */
-} Func;
-
-typedef struct {
-    const char *name;               /* interned install name as written */
-    uint32_t    reexport;
-} Lib;
-
-typedef struct {
-    uint64_t    start, size;        /* from the cache base; size 0 = unknown */
-    SymModule   id;
-    uint32_t    pad;
-    const char *install_name;       /* the cache's path of the image (interned) */
-} RegionImg;
-
-typedef struct Tables Tables;
-struct Tables {
-    Tables        *next;            /* retired list */
-    Arena          arena;
-    bool           has_dsym;
-    Dsym           dsym;
-    Func          *funcs;    uint32_t nfuncs;
-    Lib           *libs;     uint32_t nlibs;
-    const uint8_t *exports;  size_t   exports_size;
-    uint32_t       filetype;
-    const char    *install_name;    /* "" for none */
-    RegionImg     *rimgs;    uint32_t nrimgs;   /* cache order */
-    RegionImg     *rsorted;                     /* the same, sorted by start */
-    UnwindTable    leaf;                        /* leaf_state (plan 5.4.1); empty when unknown */
-    /* summary, copied into the Mod at publish */
-    uint32_t       source, mflags, function_count;
-    const char    *debug_path, *error;
-    const char    *dsym_sp;         /* search path the dSYM came from, or NULL */
-    const char    *learned_path;    /* a cache region's file, when it had no path */
-    bool           read_without_path;
-};
+/* A module's tables are ImgTables (image_format.h), filled by its format. */
+typedef ImgTables      Tables;
+typedef ImgFunc        Func;
+typedef ImgRegionImage RegionImg;
 
 /* ---------------------------------------------------------------- modules */
 
-enum { KEY_NONE = 0, KEY_UUID = 1, KEY_PATH = 2 };
+enum { KEY_NONE = 0, KEY_ID = 1, KEY_PATH = 2 };
 
 typedef struct {
     /* fixed at registration */
     uint32_t    key;                /* KEY_* */
     uint32_t    desc_flags;         /* SYM_DESC_* */
-    uint8_t     uuid[16];
+    ImgId       id;                 /* KEY_ID only: kind, length and bytes (base/module_id.h) */
     uint64_t    size;
     uint32_t    epoch;
     const char *key_path;           /* interned, KEY_PATH only */
@@ -128,36 +86,36 @@ typedef struct {
     uint32_t    container, cache_index; /* cache_index stored before container */
     uint32_t    state, requested;
     Tables     *tables;
+    const ImgFormat *fmt;           /* the format of the last published tables; NULL
+                                       before. Never cleared (trim leaves it), so
+                                       it is read without touching tables. */
     uint32_t    source, mflags, function_count;
     const char *debug_path, *error, *install_name;
     /* q_lock */
     SymModule   qprev, qnext;
     bool        inq, trim_mark, reread, read_without_path;
-    const char *dsym_sp;
+    const char *debug_sp;
     /* worker only */
     bool        pinned;
-    uint8_t     pinned_uuid[16];
+    ImgId       pinned_id;          /* the file's identity, for a module known by path only */
+    ImgId       debug_key;          /* of the last read: what its debug info matches */
+    const char *debug_name;         /* of the last read (ImgTables.debug_name) */
 } Mod;
 
 typedef struct {
-    uint8_t     uuid[16];
-    const char *path;               /* the DWARF file */
+    ImgId       key;
+    const char *path;               /* the debug file */
     const char *sp;                 /* search path it was found under */
 } IdxEnt;
-
-typedef struct {
-    uint8_t      uuid[16];
-    SharedCache *c;
-} CacheEnt;
 
 typedef struct {
     Symbols         base;
     SymNotifyFn     notify;
     void           *user;
 
-    pthread_mutex_t reg_lock, str_lock, q_lock, gen_lock;
-    pthread_cond_t  q_cond;
-    pthread_t       worker;
+    OsMutex         reg_lock, str_lock, q_lock, gen_lock;
+    OsCond          q_cond;
+    OsThread        worker;
 
     Arena           arena;          /* pages and registry hash (reg_lock) */
     Mod           **pages;
@@ -180,14 +138,16 @@ typedef struct {
     uint32_t        npaths;
 
     /* worker only */
-    Arena           scratch;        /* MachO tables of the file being read */
+    Arena           scratch;        /* ImgCtx.scratch: the format's tables of the file being read */
     Arena           idx_arena;
     IdxEnt         *idx;
     uint32_t        nidx;
     uint32_t       *idx_hash;       /* 2 * MAX_INDEX slots, hcap in use */
     uint32_t        hcap;
-    CacheEnt        caches[MAX_CACHES];
-    uint32_t        ncaches;
+    const char     *wpaths[MAX_PATHS]; /* the search paths in effect (ImgCtx.paths) */
+    uint32_t        nwpaths;
+    /* per format (img_format_at), from create; the worker's between start and join */
+    void           *fmt_st[IMG_FORMAT_MAX];
 
     Tables          empty;          /* tables of a module that can never be read */
     Tables          oom;            /* a read ran out of memory: no tables; trim makes it unread again */
@@ -211,9 +171,9 @@ static void store_str(const char **p, const char *v) { atomic_store_release_ptr(
 
 static void bump_generation(Res *r)
 {
-    pthread_mutex_lock(&r->gen_lock);
+    os_mutex_lock(&r->gen_lock);
     atomic_store_release_u64(&r->generation, r->generation + 1);
-    pthread_mutex_unlock(&r->gen_lock);
+    os_mutex_unlock(&r->gen_lock);
 }
 
 /* ---------------------------------------------------------------- interning */
@@ -261,13 +221,11 @@ static const char *intern_locked(Res *r, const char *s, size_t len)
 
 static const char *intern(Res *r, const char *s, size_t len)
 {
-    pthread_mutex_lock(&r->str_lock);
+    os_mutex_lock(&r->str_lock);
     const char *p = intern_locked(r, s, len);
-    pthread_mutex_unlock(&r->str_lock);
+    os_mutex_unlock(&r->str_lock);
     return p;
 }
-
-static const char *intern_cb(void *user, const char *s) { return intern(user, s, strlen(s)); }
 
 /* a followed by b */
 static const char *intern_cat(Res *r, const char *a, size_t al, const char *b, size_t bl)
@@ -279,13 +237,6 @@ static const char *intern_cat(Res *r, const char *a, size_t al, const char *b, s
     memcpy(p + al, b, bl);
     const char *s = intern(r, p, al + bl);
     if (p != buf) free(p);
-    return s;
-}
-
-/* The linker's name without the Mach-O underscore (plan 4.8 Names). */
-static const char *strip_us(const char *s, uint32_t *len)
-{
-    if (*len && s[0] == '_') { (*len)--; return s + 1; }
     return s;
 }
 
@@ -312,7 +263,7 @@ static void write_fallback(char *buf, const char *name, uint64_t off)
 
 static uint32_t mod_hash(const Mod *m)
 {
-    if (m->key == KEY_UUID) return hash_bytes(m->uuid, 16);
+    if (m->key == KEY_ID) return hash_bytes(m->id.b, m->id.len) ^ (m->id.kind * 0x9E3779B9u);
     uintptr_t p = (uintptr_t)m->key_path;
     return hash_bytes(&p, sizeof p) ^ (m->epoch * 0x9E3779B9u);
 }
@@ -347,23 +298,22 @@ static SymModule reg_find(Res *r, const Mod *probe)
     for (; r->reg[h]; h = (h + 1) & (r->reg_cap - 1)) {
         const Mod *m = mod_get(r, r->reg[h]);
         if (m->key != probe->key) continue;
-        if (probe->key == KEY_UUID ? memcmp(m->uuid, probe->uuid, 16) == 0
+        if (probe->key == KEY_ID ? img_id_equal(&m->id, &probe->id)
                                    : m->key_path == probe->key_path && m->epoch == probe->epoch)
             return r->reg[h];
     }
     return 0;
 }
 
-static const char *display_name(Res *r, const char *path, const uint8_t *uuid)
+static const char *display_name(Res *r, const char *path, const ImgId *id)
 {
     if (*path) {
-        const char *b = strrchr(path, '/');
-        b = b ? b + 1 : path;
+        const char *b = os_path_basename(path);
         return intern(r, b, strlen(b));
     }
-    if (uuid) {
+    if (id && id->len >= 4) {
         char hex[9];
-        snprintf(hex, sizeof hex, "%02X%02X%02X%02X", uuid[0], uuid[1], uuid[2], uuid[3]);
+        snprintf(hex, sizeof hex, "%02X%02X%02X%02X", id->b[0], id->b[1], id->b[2], id->b[3]);
         return intern(r, hex, 8);
     }
     return r->s_unknown;
@@ -386,7 +336,7 @@ static SymModule mod_new(Res *r, const Mod *proto)
     if (m->key == KEY_NONE) {
         m->tables = &r->empty;
         m->state = SYM_STATE_DONE;
-        m->error = intern(r, "neither path nor UUID known", 27);
+        m->error = intern(r, "neither path nor id known", 25);
         if (!m->error) return 0;
     }
     atomic_store_release_u32(&r->count, id);
@@ -404,15 +354,15 @@ static void learn_path(Res *r, Mod *m, SymModule id, const char *path)
     if (!name) return;
     store_str(&m->path, path);
     store_str(&m->name, name);
-    pthread_mutex_lock(&r->q_lock);
+    os_mutex_lock(&r->q_lock);
     /* read before the path was known: read again with it */
     if (m->read_without_path && !m->inq && atomic_load_acquire_u32(&m->state) == SYM_STATE_DONE) {
         m->reread = true;
         atomic_store_release_u32(&m->state, SYM_STATE_QUEUED);
         q_push(r, id, false);
-        pthread_cond_signal(&r->q_cond);
+        os_cond_signal(&r->q_cond);
     }
-    pthread_mutex_unlock(&r->q_lock);
+    os_mutex_unlock(&r->q_lock);
     bump_generation(r);
 }
 
@@ -420,19 +370,21 @@ static SymModule r_add_module(Symbols *s, const SymModuleDesc *d)
 {
     Res *r = (Res *)s;
     if (!d) return 0;
-    pthread_mutex_lock(&r->reg_lock);
-    bool has_uuid = (d->flags & SYM_DESC_UUID_KNOWN) != 0;
+    os_mutex_lock(&r->reg_lock);
+    bool has_id = module_id_valid(d->id_kind, d->id_len) && d->id_len <= MODULE_ID_MAX;
     bool has_path = d->path && d->path_len;
     const char *path = has_path ? intern(r, d->path, d->path_len) : r->s_empty;
     SymModule id = 0;
     if (!path) goto out;
     Mod probe;
     memset(&probe, 0, sizeof probe);
-    probe.desc_flags = d->flags & (SYM_DESC_UUID_KNOWN | SYM_DESC_SHARED_CACHE);
+    probe.desc_flags = d->flags & SYM_DESC_SHARED_CACHE;
     probe.size = d->size;
-    if (has_uuid) {
-        probe.key = KEY_UUID;
-        memcpy(probe.uuid, d->uuid, 16);
+    if (has_id) {
+        probe.key = KEY_ID;
+        probe.id.kind = d->id_kind;
+        probe.id.len = d->id_len;
+        memcpy(probe.id.b, d->id, d->id_len);
     } else if (has_path) {
         probe.key = KEY_PATH;
         probe.key_path = path;
@@ -443,28 +395,31 @@ static SymModule r_add_module(Symbols *s, const SymModuleDesc *d)
         goto out;
     }
     probe.path = path;
-    probe.name = display_name(r, path, has_uuid ? d->uuid : NULL);
+    probe.name = display_name(r, path, has_id ? &probe.id : NULL);
     probe.source = SYM_SOURCE_NONE;
     probe.debug_path = probe.error = probe.install_name = r->s_empty;
     if (probe.name) id = mod_new(r, &probe);
 out:
-    pthread_mutex_unlock(&r->reg_lock);
+    os_mutex_unlock(&r->reg_lock);
     return id;
 }
 
-/* An image found in a cache region (worker). */
-static SymModule add_cache_image(Res *r, SymModule region, uint32_t index, const SharedCacheImage *img)
+/* An image found in a region (worker; ImgCtx.add_region_image). It is keyed
+ * by (kind, id) like any module; an image without a valid id is
+ * registered by its path alone. */
+static SymModule add_cache_image(void *user, SymModule region, uint32_t index, const char *ipath,
+                                 size_t ipath_len, const ImgId *iid, uint64_t isize)
 {
-    pthread_mutex_lock(&r->reg_lock);
+    Res *r = user;
+    os_mutex_lock(&r->reg_lock);
     SymModule id = 0;
-    const char *path = intern(r, img->path, img->path_len);
+    const char *path = intern(r, ipath, ipath_len);
     if (!path) goto out;
     Mod probe;
     memset(&probe, 0, sizeof probe);
-    if (img->has_uuid) {
-        probe.key = KEY_UUID;
-        probe.desc_flags = SYM_DESC_UUID_KNOWN;
-        memcpy(probe.uuid, img->uuid, 16);
+    if (iid && module_id_valid(iid->kind, iid->len)) {
+        probe.key = KEY_ID;
+        probe.id = *iid;
         if ((id = reg_find(r, &probe)) != 0) {
             Mod *m = mod_get(r, id);
             if (!atomic_load_acquire_u32(&m->container) && atomic_load_acquire_u32(&m->state) != SYM_STATE_DONE) {
@@ -475,7 +430,7 @@ static SymModule add_cache_image(Res *r, SymModule region, uint32_t index, const
             goto out;
         }
     }
-    probe.size = img->text_size;
+    probe.size = isize;
     probe.path = path;
     probe.name = display_name(r, path, NULL);
     probe.container = region;
@@ -484,7 +439,7 @@ static SymModule add_cache_image(Res *r, SymModule region, uint32_t index, const
     probe.debug_path = probe.error = probe.install_name = r->s_empty;
     if (probe.name) id = mod_new(r, &probe);
 out:
-    pthread_mutex_unlock(&r->reg_lock);
+    os_mutex_unlock(&r->reg_lock);
     return id;
 }
 
@@ -520,15 +475,15 @@ static void q_push(Res *r, SymModule id, bool head)
 static void request(Res *r, SymModule id, Mod *m)
 {
     if (atomic_load_acquire_u32(&m->requested) && atomic_load_acquire_u32(&r->qhead) == id) return;
-    pthread_mutex_lock(&r->q_lock);
+    os_mutex_lock(&r->q_lock);
     uint32_t st = atomic_load_acquire_u32(&m->state);
     if (!tables_of(m) && (st == SYM_STATE_UNREAD || st == SYM_STATE_QUEUED)) {
         atomic_store_release_u32(&m->requested, 1);
         atomic_store_release_u32(&m->state, SYM_STATE_QUEUED);
         q_push(r, id, true);
-        pthread_cond_signal(&r->q_cond);
+        os_cond_signal(&r->q_cond);
     }
-    pthread_mutex_unlock(&r->q_lock);
+    os_mutex_unlock(&r->q_lock);
 }
 
 /* ---------------------------------------------------------------- tables */
@@ -547,23 +502,9 @@ static Tables *tables_new(void)
 static void tables_free(Res *r, Tables *t)
 {
     if (!t || t == &r->empty || t == &r->oom) return;
-    if (t->has_dsym) dsym_close(&t->dsym);
+    if (t->debug_ops) t->debug_ops->close(t->debug);
     Arena a = t->arena;
     arena_release(&a);
-}
-
-static int func_cmp(const void *x, const void *y)
-{
-    const Func *a = x, *b = y;
-    if (a->start != b->start) return a->start < b->start ? -1 : 1;
-    /* a stub wins over a plain start at the same offset */
-    return (int)(b->flags & SYM_FRAME_STUB) - (int)(a->flags & SYM_FRAME_STUB);
-}
-
-static int u64_cmp(const void *x, const void *y)
-{
-    uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
-    return a < b ? -1 : a > b;
 }
 
 /* Index of the last function starting at or below q, or -1. */
@@ -592,24 +533,46 @@ static const Func *func_exact(const Tables *t, uint64_t start)
     return i >= 0 && t->funcs[i].start == start ? &t->funcs[i] : NULL;
 }
 
-static const char *set_error(Res *r, const char *a, const char *b)
+/* ------------------------------------------------------------- formats */
+
+/* The format a module's id kind names; any thread. Module keys hold a Mach-O
+ * id kind (a path-only module has none: the native format). */
+static const ImgFormat *kind_format(const Mod *m)
 {
-    char buf[512];
-    if (a && b) snprintf(buf, sizeof buf, "%s; %s", a, b);
-    else snprintf(buf, sizeof buf, "%s", a ? a : b ? b : "");
-    return intern(r, buf, strlen(buf));
+    const ImgFormat *f = m->key == KEY_ID ? img_format_for_kind(m->id.kind) : NULL;
+    return f ? f : img_format_native();
 }
 
-/* --------------------------------------------------------- dSYM index */
+/* The format of a module for the any-thread questions (is_system_path, the
+ * symbol prefix, library names): the one that read it, else by its kind.
+ * Reads no tables: module_info may run while trim frees them (symbols.h). */
+static const ImgFormat *mod_format(Mod *m)
+{
+    const ImgFormat *f = atomic_load_acquire_ptr((void *const *)&m->fmt);
+    return f ? f : kind_format(m);
+}
+
+static void *fmt_state(Res *r, const ImgFormat *f)
+{
+    for (uint32_t i = 0; i < img_format_count(); i++) if (img_format_at(i) == f) return r->fmt_st[i];
+    return NULL;
+}
+
+/* --------------------------------------------------------- debug index */
+
+static uint32_t id_hash(const ImgId *k)
+{
+    return hash_bytes(k->b, k->len) ^ (k->kind * 0x9E3779B9u);
+}
 
 /* Open addressing over idx (entry + 1, 0 = empty); hcap a power of two of
- * at least twice nidx. Only the first entry of a UUID, in search-path order,
+ * at least twice nidx. Only the first entry of a key, in search-path order,
  * is inserted, so that is the one found. */
-static const IdxEnt *idx_find(const Res *r, const uint8_t uuid[16])
+static const IdxEnt *idx_find(const Res *r, const ImgId *key)
 {
     if (!r->nidx) return NULL;
-    for (uint32_t h = hash_bytes(uuid, 16) & (r->hcap - 1); r->idx_hash[h]; h = (h + 1) & (r->hcap - 1))
-        if (memcmp(r->idx[r->idx_hash[h] - 1].uuid, uuid, 16) == 0) return &r->idx[r->idx_hash[h] - 1];
+    for (uint32_t h = id_hash(key) & (r->hcap - 1); r->idx_hash[h]; h = (h + 1) & (r->hcap - 1))
+        if (img_id_equal(&r->idx[r->idx_hash[h] - 1].key, key)) return &r->idx[r->idx_hash[h] - 1];
     return NULL;
 }
 
@@ -620,369 +583,74 @@ static void idx_hash_build(Res *r)
     r->hcap = cap;
     memset(r->idx_hash, 0, (size_t)cap * sizeof *r->idx_hash);
     for (uint32_t i = 0; i < r->nidx; i++) {
-        uint32_t h = hash_bytes(r->idx[i].uuid, 16) & (cap - 1);
+        uint32_t h = id_hash(&r->idx[i].key) & (cap - 1);
         bool dup = false;
         for (; r->idx_hash[h]; h = (h + 1) & (cap - 1))
-            if (memcmp(r->idx[r->idx_hash[h] - 1].uuid, r->idx[i].uuid, 16) == 0) { dup = true; break; }
+            if (img_id_equal(&r->idx[r->idx_hash[h] - 1].key, &r->idx[i].key)) { dup = true; break; }
         if (!dup) r->idx_hash[h] = i + 1;
     }
 }
 
-static bool has_suffix(const char *s, const char *suf)
+/* ImgCtx.index_add: false when the index is full. A path that cannot be
+ * interned is left out. */
+static bool ctx_index_add(void *user, const ImgId *key, const char *path, const char *sp)
 {
-    size_t n = strlen(s), m = strlen(suf);
-    return n >= m && strcmp(s + n - m, suf) == 0;
+    Res *r = user;
+    if (r->nidx >= MAX_INDEX) return false;
+    const char *ip = intern(r, path, strlen(path));
+    if (!ip) return true;
+    IdxEnt *e = &r->idx[r->nidx++];
+    e->key = *key;
+    e->path = ip;
+    e->sp = sp;
+    return true;
 }
 
-static void idx_bundle(Res *r, const char *bundle, const char *sp)
+static const char *ctx_index_find(void *user, const ImgId *key, const char **sp)
 {
-    char dir[PATH_CAP], path[PATH_CAP];
-    if (snprintf(dir, sizeof dir, "%s/Contents/Resources/DWARF", bundle) >= (int)sizeof dir) return;
-    DIR *dp = opendir(dir);
-    if (!dp) return;
-    struct dirent *de;
-    int seen = 0;
-    while (seen < 64 && r->nidx < MAX_INDEX && (de = readdir(dp)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >= (int)sizeof path) continue;
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        seen++;
-        uint8_t u[32][16];
-        int n = dsym_file_uuids(path, u, 32);
-        const char *ip = n ? intern(r, path, strlen(path)) : NULL;
-        for (int i = 0; i < n && ip && r->nidx < MAX_INDEX; i++) {
-            IdxEnt *e = &r->idx[r->nidx++];
-            memcpy(e->uuid, u[i], 16);
-            e->path = ip;
-            e->sp = sp;
-        }
-    }
-    closedir(dp);
+    const IdxEnt *e = idx_find(user, key);
+    if (!e) return NULL;
+    *sp = e->sp;
+    return e->path;
 }
 
-/* Index every dSYM under the search paths (worker). */
+static const char *ctx_intern(void *user, const char *s, size_t len) { return intern(user, s, len); }
+
+static const char *ctx_intern_synthetic(void *user, const char *mname, uint64_t start)
+{
+    return intern_synthetic(user, mname, start);
+}
+
+/* What a format is lent for a read (worker). */
+static void ctx_init(Res *r, ImgCtx *c)
+{
+    c->user = r;
+    c->scratch = &r->scratch;
+    c->empty = r->s_empty;
+    c->paths = r->wpaths;
+    c->npaths = r->nwpaths;
+    c->intern = ctx_intern;
+    c->intern_synthetic = ctx_intern_synthetic;
+    c->index_add = ctx_index_add;
+    c->index_find = ctx_index_find;
+    c->add_region_image = add_cache_image;
+}
+
+/* Index every debug file under the search paths (worker). */
 static void idx_rebuild(Res *r, const char *const *paths, uint32_t npaths)
 {
+    memcpy(r->wpaths, paths, npaths * sizeof *paths);
+    r->nwpaths = npaths;
     r->nidx = 0;
-    for (uint32_t i = 0; i < npaths; i++) {
-        char p[PATH_CAP];
-        size_t n = strlen(paths[i]);
-        while (n > 1 && paths[i][n - 1] == '/') n--;
-        if (n >= sizeof p) continue;
-        memcpy(p, paths[i], n);
-        p[n] = 0;
-        if (has_suffix(p, ".dSYM")) { idx_bundle(r, p, paths[i]); continue; }
-        DIR *dp = opendir(p);
-        if (!dp) continue;
-        struct dirent *de;
-        int entries = 0;
-        while (entries < 65536 && (de = readdir(dp)) != NULL) {
-            entries++;
-            char b[PATH_CAP];
-            if (!has_suffix(de->d_name, ".dSYM")) continue;
-            if (snprintf(b, sizeof b, "%s/%s", p, de->d_name) >= (int)sizeof b) continue;
-            idx_bundle(r, b, paths[i]);
-        }
-        closedir(dp);
-    }
+    ImgCtx c;
+    ctx_init(r, &c);
+    for (uint32_t i = 0; i < npaths; i++)
+        for (uint32_t k = 0; k < img_format_count(); k++)
+            img_format_at(k)->index_search_path(r->fmt_st[k], &c, paths[i]);
     idx_hash_build(r);
 }
 
-/* ------------------------------------------------------ reading a file */
-
-typedef struct { uint64_t offset; const char *name; uint32_t len; uint32_t ext; } NameCand;
-
-/* Name at an exact offset from a sorted list: N_EXT first, then table order. */
-static const NameCand *pick_name(const NameCand *c, uint32_t n, uint32_t *cur, uint64_t off)
-{
-    while (*cur < n && c[*cur].offset < off) (*cur)++;
-    const NameCand *best = NULL;
-    for (uint32_t i = *cur; i < n && c[i].offset == off; i++)
-        if (!best || (c[i].ext && !best->ext)) best = &c[i];
-    return best;
-}
-
-/* The leaf unwind table (unwind.h) of a file image: its __TEXT from the slice
- * (header at offset 0) and LC_FUNCTION_STARTS only, so an image without
- * function starts answers SYM_LEAF_UNKNOWN everywhere (R4). */
-static bool build_leaf_file(Tables *t, const MachO *bin)
-{
-    for (uint32_t i = 0; i < bin->nsegs; i++) {
-        const MachOSegment *sg = &bin->segs[i];
-        if (strcmp(sg->name, "__TEXT") != 0) continue;
-        if (sg->fileoff != 0 || !bin->size) return true;
-        UnwindImage im;
-        uint64_t size = sg->filesize < bin->size ? sg->filesize : bin->size;
-        if (!unwind_image_from_header(&im, bin->data, size)) return true;
-        im.starts = bin->func_starts;
-        im.nstarts = bin->nfunc_starts;
-        return unwind_build(&im, &t->arena, &t->leaf);
-    }
-    return true;
-}
-
-static bool read_binary_tables(Res *r, Tables *t, const MachO *bin, bool bin_ok, const char *mname)
-{
-    const Dsym *d = t->has_dsym ? &t->dsym : NULL;
-    Arena *sa = &r->scratch;
-    /* candidate starts: function starts, code symbols, the dSYM's code symbols */
-    size_t ncand = (bin_ok ? (size_t)bin->nfunc_starts + bin->nsyms : 0) + (d ? d->nsyms : 0);
-    uint64_t *starts = ncand ? arena_push(sa, ncand * sizeof *starts) : NULL;
-    NameCand *bn = bin_ok && bin->nsyms ? arena_push(sa, (size_t)bin->nsyms * sizeof *bn) : NULL;
-    if ((ncand && !starts) || (bin_ok && bin->nsyms && !bn)) return false;
-    size_t ns = 0;
-    uint32_t nbn = 0;
-    if (bin_ok) {
-        for (uint32_t i = 0; i < bin->nfunc_starts; i++) starts[ns++] = bin->func_starts[i];
-        for (uint32_t i = 0; i < bin->nsyms; i++) {
-            const MachOSymbol *s = &bin->syms[i];
-            if (!s->is_code) continue;
-            starts[ns++] = s->offset;
-            bn[nbn].offset = s->offset; bn[nbn].name = s->name; bn[nbn].len = s->name_len;
-            bn[nbn].ext = (s->type & 0x01u) != 0;
-            nbn++;
-        }
-    }
-    if (d) for (uint32_t i = 0; i < d->nsyms; i++) starts[ns++] = d->syms[i].offset;
-    if (ns) qsort(starts, ns, sizeof *starts, u64_cmp);
-    size_t nu = 0;
-    for (size_t i = 0; i < ns; i++) if (nu == 0 || starts[nu - 1] != starts[i]) starts[nu++] = starts[i];
-
-    uint32_t nstubs = bin_ok ? bin->nstubs : 0;
-    size_t nf = nu + nstubs;
-    if (nf > UINT32_MAX) return false;
-    t->funcs = nf ? arena_push(&t->arena, nf * sizeof *t->funcs) : NULL;
-    if (nf && !t->funcs) return false;
-    uint32_t w = 0, cb = 0, cd = 0, named = 0;
-    for (size_t i = 0; i < nu; i++) {
-        Func *f = &t->funcs[w];
-        memset(f, 0, sizeof *f);
-        f->start = starts[i];
-        /* plan 4.8 Names: the dSYM's symbol table, then the binary's */
-        const char *nm = NULL;
-        uint32_t nl = 0;
-        if (d) {
-            while (cd < d->nsyms && d->syms[cd].offset < f->start) cd++;
-            const DsymSymbol *best = NULL;
-            for (uint32_t k = cd; k < d->nsyms && d->syms[k].offset == f->start; k++)
-                if (!best || (d->syms[k].ext && !best->ext)) best = &d->syms[k];
-            if (best) { nm = best->name; nl = best->name_len; }
-        }
-        const NameCand *bc = pick_name(bn, nbn, &cb, f->start);
-        if (!nm && bc) { nm = bc->name; nl = bc->len; }
-        if (nm) {
-            nm = strip_us(nm, &nl);
-            f->name = intern(r, nm, nl);
-            named++;
-        } else {
-            f->name = intern_synthetic(r, mname, f->start);
-            f->flags = SYM_FRAME_SYNTHETIC;
-        }
-        if (!f->name) return false;
-        w++;
-    }
-    for (uint32_t i = 0; i < nstubs; i++) {
-        const MachOStub *st = &bin->stubs[i];
-        Func *f = &t->funcs[w];
-        memset(f, 0, sizeof *f);
-        f->start = st->offset;
-        f->size = st->size;
-        f->flags = SYM_FRAME_STUB;
-        uint32_t tl = st->symbol_len;
-        const char *tg = strip_us(st->symbol, &tl);
-        f->stub_target = intern(r, tg, tl);
-        f->name = intern_cat(r, "DYLD-STUB$$", 11, tg, tl);
-        int32_t ord = st->ordinal;
-        /* a weak lookup shows only in the chained-fixups imports (macho.h) */
-        for (uint32_t k = 0; k < bin->nimports; k++)
-            if (bin->imports[k].ordinal == MACHO_ORDINAL_WEAK && bin->imports[k].name_len == st->symbol_len &&
-                memcmp(bin->imports[k].name, st->symbol, st->symbol_len) == 0) { ord = MACHO_ORDINAL_WEAK; break; }
-        f->stub_library = r->s_empty;
-        if (ord > 0 && (uint32_t)ord <= bin->nlibs) {
-            f->stub_kind = SYM_LIB_NAMED;
-            f->stub_library = intern(r, bin->libs[ord - 1].name, bin->libs[ord - 1].name_len);
-        } else if (ord == MACHO_ORDINAL_SELF) {
-            f->stub_kind = SYM_LIB_SELF;
-        } else if (ord == MACHO_ORDINAL_MAIN) {
-            f->stub_kind = SYM_LIB_MAIN;
-        } else {
-            f->stub_kind = SYM_LIB_FLAT;
-        }
-        if (!f->stub_target || !f->name || !f->stub_library) return false;
-        w++;
-    }
-    qsort(t->funcs, w, sizeof *t->funcs, func_cmp);
-    /* drop a plain start that a stub (sorted first) already covers; sizes */
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < w; i++) {
-        if (k && t->funcs[k - 1].start == t->funcs[i].start) continue;
-        if (k && (t->funcs[k - 1].flags & SYM_FRAME_STUB) && t->funcs[i].start < t->funcs[k - 1].start + t->funcs[k - 1].size)
-            continue;
-        t->funcs[k++] = t->funcs[i];
-    }
-    for (uint32_t i = 0; i < k; i++) {
-        Func *f = &t->funcs[i];
-        if (f->flags & SYM_FRAME_STUB) continue;
-        uint64_t end = i + 1 < k ? t->funcs[i + 1].start : 0;
-        if (bin_ok) {
-            const MachOSection *s = macho_section_for_addr(bin, bin->image_base + f->start);
-            if (s) {
-                uint64_t se = s->addr - bin->image_base + s->size;
-                if (!end || se < end) end = se;
-            }
-        }
-        f->size = end > f->start ? end - f->start : 0;
-    }
-    t->nfuncs = k;
-    t->function_count = k;
-
-    if (bin_ok) {
-        t->filetype = bin->filetype;
-        t->install_name = bin->install_name ? intern(r, bin->install_name, bin->install_name_len) : r->s_empty;
-        if (!t->install_name) return false;
-        t->libs = bin->nlibs ? arena_push(&t->arena, (size_t)bin->nlibs * sizeof *t->libs) : NULL;
-        if (bin->nlibs && !t->libs) return false;
-        for (uint32_t i = 0; i < bin->nlibs; i++) {
-            t->libs[i].name = intern(r, bin->libs[i].name, bin->libs[i].name_len);
-            t->libs[i].reexport = bin->libs[i].reexport;
-            if (!t->libs[i].name) return false;
-        }
-        t->nlibs = bin->nlibs;
-        if (bin->exports_size) {
-            uint8_t *e = arena_push(&t->arena, bin->exports_size);
-            if (!e) return false;
-            memcpy(e, bin->exports, bin->exports_size);
-            t->exports = e;
-            t->exports_size = bin->exports_size;
-        }
-    }
-    if (bin_ok && !build_leaf_file(t, bin)) return false;
-    t->source = d ? SYM_SOURCE_DSYM : named ? SYM_SOURCE_SYMBOL_TABLE : k ? SYM_SOURCE_FUNCTION_STARTS : SYM_SOURCE_NONE;
-    return true;
-}
-
-/* An image outside the shared cache: binary, then dSYM (worker). */
-static bool read_file_module(Res *r, Mod *m, Tables *t)
-{
-    const char *path = load_str((const char *const *)&m->path);
-    const char *mname = load_str((const char *const *)&m->name);
-    bool have_uuid = m->key == KEY_UUID;
-    uint8_t uuid[16];
-    if (have_uuid) memcpy(uuid, m->uuid, 16);
-    else if (m->pinned) { memcpy(uuid, m->pinned_uuid, 16); have_uuid = true; }
-
-    const char *bin_err = NULL, *dsym_err = NULL;
-    MachO bin;
-    bool bin_ok = false;
-    uint32_t cputype = 0;
-    arena_reset(&r->scratch);
-    t->read_without_path = !*path;
-    if (*path) {
-        MachOWant w = { MACHO_CPU_HOST, false, 0, have_uuid ? uuid : NULL };
-        MachOError e = macho_open(&bin, path, &w, &r->scratch);
-        /* Rosetta: an x86_64-only file, or a universal file whose host slice
-         * is not the image the process loaded (its UUID differs) */
-        bool host_mismatch = e == MACHO_OK && have_uuid && (!bin.has_uuid || memcmp(bin.uuid, uuid, 16) != 0);
-        if ((e == MACHO_ERR_ARCH || host_mismatch) && MACHO_CPU_HOST == MACHO_CPU_ARM64) {
-            MachO alt;
-            w.cputype = MACHO_CPU_X86_64;
-            MachOError e2 = macho_open(&alt, path, &w, &r->scratch);
-            if (e2 == MACHO_OK && (!host_mismatch || (alt.has_uuid && memcmp(alt.uuid, uuid, 16) == 0))) {
-                if (e == MACHO_OK) macho_close(&bin);
-                bin = alt;
-                e = MACHO_OK;
-            } else if (e2 == MACHO_OK) {
-                macho_close(&alt);
-            } else if (e == MACHO_ERR_ARCH) {
-                e = e2;
-            }
-        }
-        if (e == MACHO_OK) {
-            if (have_uuid && (!bin.has_uuid || memcmp(bin.uuid, uuid, 16) != 0)) {
-                t->mflags |= SYM_MODULE_FILE_CHANGED;
-                bin_err = "the file is from a different build (UUID mismatch)";
-                macho_close(&bin);
-            } else {
-                bin_ok = true;
-                cputype = bin.cputype;
-                if (!have_uuid && bin.has_uuid) {
-                    memcpy(m->pinned_uuid, bin.uuid, 16);
-                    m->pinned = true;
-                    memcpy(uuid, bin.uuid, 16);
-                    have_uuid = true;
-                }
-            }
-        } else {
-            bin_err = macho_error_string(e);
-        }
-    } else {
-        bin_err = "path unknown";
-    }
-
-    if (have_uuid) {
-        char found[PATH_CAP];
-        DsymError fe = dsym_find(path, uuid, NULL, 0, found, sizeof found);
-        if (fe != DSYM_OK) {
-            const IdxEnt *ie = idx_find(r, uuid);
-            if (ie && snprintf(found, sizeof found, "%s", ie->path) < (int)sizeof found) {
-                fe = DSYM_OK;
-                t->dsym_sp = ie->sp;
-            }
-        }
-        if (fe == DSYM_OK) {
-            MachOWant dw = { cputype ? cputype : MACHO_CPU_HOST, false, 0, uuid };
-            DsymError oe = dsym_open(&t->dsym, found, &dw);
-            if (oe == DSYM_ERR_MISMATCH && !cputype && MACHO_CPU_HOST == MACHO_CPU_ARM64) {
-                dw.cputype = MACHO_CPU_X86_64;
-                oe = dsym_open(&t->dsym, found, &dw);
-            }
-            if (oe == DSYM_OK) {
-                if (dsym_map_strings(&t->dsym, intern_cb, r)) {
-                    t->has_dsym = true;
-                    t->debug_path = intern(r, found, strlen(found));
-                } else {
-                    dsym_close(&t->dsym);
-                    oe = DSYM_ERR_MEMORY;
-                }
-            }
-            if (oe != DSYM_OK) { dsym_err = dsym_error_string(oe); t->dsym_sp = NULL; }
-        } else {
-            dsym_err = dsym_error_string(fe);
-        }
-    }
-    bool ok = read_binary_tables(r, t, bin_ok ? &bin : NULL, bin_ok, mname);
-    if (bin_ok) macho_close(&bin);
-    arena_reset(&r->scratch);
-    if (!ok) return false;
-    if (t->has_dsym) {
-        if (t->dsym.line_rows) t->mflags |= SYM_MODULE_HAS_LINES;
-        if (t->dsym.inlined) t->mflags |= SYM_MODULE_HAS_INLINE;
-    }
-    t->error = t->has_dsym ? r->s_empty : set_error(r, bin_err, dsym_err);
-    return t->error != NULL;
-}
-
-/* ----------------------------------------------------- the shared cache */
-
-static SharedCache *cache_get(Res *r, const uint8_t uuid[16], const char *path, const char **learned)
-{
-    for (uint32_t i = 0; i < r->ncaches; i++)
-        if (memcmp(r->caches[i].uuid, uuid, 16) == 0) return r->caches[i].c;
-    if (r->ncaches == MAX_CACHES) return NULL;
-    SharedCache *c = NULL;
-    if (path && *path) shared_cache_open(&c, path, uuid);
-    if (!c) {
-        char p[PATH_CAP];
-        if (shared_cache_find(NULL, uuid, p, sizeof p) && shared_cache_open(&c, p, uuid) == SHARED_CACHE_OK &&
-            learned)
-            *learned = intern(r, p, strlen(p));
-    }
-    if (!c) return NULL;
-    memcpy(r->caches[r->ncaches].uuid, uuid, 16);
-    r->caches[r->ncaches++].c = c;
-    return c;
-}
+/* ------------------------------------------------------ reading a module */
 
 static int rimg_cmp(const void *x, const void *y)
 {
@@ -990,122 +658,14 @@ static int rimg_cmp(const void *x, const void *y)
     return a < b ? -1 : a > b;
 }
 
-static bool read_region(Res *r, Mod *m, SymModule id, Tables *t)
+/* A region's images by start, for region_find. */
+static bool region_sort(Tables *t)
 {
-    const char *path = load_str((const char *const *)&m->path);
-    t->source = SYM_SOURCE_SHARED_CACHE;
-    t->error = r->s_empty;
-    t->install_name = r->s_empty;
-    if (m->key != KEY_UUID) { t->source = SYM_SOURCE_NONE; t->error = intern(r, "shared cache without a UUID", 27); return t->error != NULL; }
-    const char *learned = NULL;
-    SharedCache *c = cache_get(r, m->uuid, path, &learned);
-    if (!c) {
-        t->source = SYM_SOURCE_NONE;
-        t->error = intern(r, "no shared cache file with this UUID", 35);
-        return t->error != NULL;
-    }
-    if (!*path) t->learned_path = learned;
-    uint32_t n = shared_cache_image_count(c);
-    t->rimgs = n ? arena_push(&t->arena, (size_t)n * sizeof *t->rimgs) : NULL;
+    uint32_t n = t->nrimgs;
     t->rsorted = n ? arena_push(&t->arena, (size_t)n * sizeof *t->rsorted) : NULL;
-    if (n && (!t->rimgs || !t->rsorted)) return false;
-    uint32_t w = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        SharedCacheImage img;
-        if (!shared_cache_image(c, i, &img)) continue;
-        SymModule im = add_cache_image(r, id, i, &img);
-        const char *in = intern(r, img.path, img.path_len);
-        if (!im || !in) return false;
-        RegionImg *ri = &t->rimgs[w];
-        ri->start = img.offset;
-        ri->size = img.text_size;
-        ri->id = im;
-        ri->install_name = in;
-        t->rsorted[w] = *ri;
-        w++;
-    }
-    t->nrimgs = w;
-    qsort(t->rsorted, w, sizeof *t->rsorted, rimg_cmp);
-    t->function_count = 0;
-    return true;
-}
-
-typedef struct { Res *r; Tables *t; const char *mname; uint32_t cap; bool oom; } CacheFuncCtx;
-
-static bool cache_func_cb(void *user, uint64_t start, uint64_t size, const char *name, uint32_t len)
-{
-    CacheFuncCtx *x = user;
-    if (x->t->nfuncs == x->cap) return false;
-    Func *f = &x->t->funcs[x->t->nfuncs];
-    memset(f, 0, sizeof *f);
-    f->start = start;
-    f->size = size;
-    if (name) {
-        name = strip_us(name, &len);
-        f->name = intern(x->r, name, len);
-    } else {
-        /* plan 5.4.6: module+0x<start>, never the preceding symbol */
-        f->name = intern_synthetic(x->r, x->mname, start);
-        f->flags = SYM_FRAME_SYNTHETIC;
-    }
-    if (!f->name) { x->oom = true; return false; }
-    x->t->nfuncs++;
-    return true;
-}
-
-static bool read_cache_image(Res *r, Mod *m, Tables *t)
-{
-    t->source = SYM_SOURCE_NONE;
-    t->install_name = r->s_empty;
-    Mod *reg = mod_get(r, atomic_load_acquire_u32(&m->container));
-    uint32_t index = atomic_load_acquire_u32(&m->cache_index);
-    const char *rpath = load_str((const char *const *)&reg->path);
-    SharedCache *c = reg->key == KEY_UUID ? cache_get(r, reg->uuid, rpath, NULL) : NULL;
-    SharedCacheImageInfo info;
-    if (!c || !shared_cache_image_info(c, index, &info)) {
-        t->error = intern(r, c ? "image in the shared cache is unreadable" : "shared cache not found", c ? 39 : 22);
-        return t->error != NULL;
-    }
-    t->filetype = info.filetype;
-    t->install_name = info.install_name ? intern(r, info.install_name, info.install_name_len) : r->s_empty;
-    t->funcs = info.function_count ? arena_push(&t->arena, (size_t)info.function_count * sizeof *t->funcs) : NULL;
-    if (!t->install_name || (info.function_count && !t->funcs)) return false;
-    CacheFuncCtx x = { r, t, load_str((const char *const *)&m->name), info.function_count, false };
-    shared_cache_image_functions(c, index, cache_func_cb, &x);
-    if (x.oom) return false;
-    t->function_count = t->nfuncs;
-    t->libs = info.lib_count ? arena_push(&t->arena, (size_t)info.lib_count * sizeof *t->libs) : NULL;
-    if (info.lib_count && !t->libs) return false;
-    for (uint32_t i = 0; i < info.lib_count; i++) {
-        const char *ln;
-        uint32_t ll;
-        bool re;
-        if (!shared_cache_image_lib(c, index, i, &ln, &ll, &re)) break;
-        if (!(t->libs[i].name = intern(r, ln, ll))) return false;
-        t->libs[i].reexport = re;
-        t->nlibs = i + 1;
-    }
-    const uint8_t *trie;
-    size_t tsz;
-    if (shared_cache_image_exports(c, index, &trie, &tsz) && tsz) {
-        uint8_t *e = arena_push(&t->arena, tsz);
-        if (!e) return false;
-        memcpy(e, trie, tsz);
-        t->exports = e;
-        t->exports_size = tsz;
-    }
-    const uint8_t *tx;
-    uint64_t txsz;
-    const uint64_t *st;
-    uint32_t nst;
-    UnwindImage ui;
-    if (shared_cache_image_text(c, index, &tx, &txsz, &st, &nst) && unwind_image_from_header(&ui, tx, txsz)) {
-        ui.starts = st;
-        ui.nstarts = nst;
-        if (!unwind_build(&ui, &t->arena, &t->leaf)) return false;
-    }
-    t->source = SYM_SOURCE_SHARED_CACHE;
-    t->error = r->s_empty;
+    if (n && !t->rsorted) return false;
+    if (n) memcpy(t->rsorted, t->rimgs, (size_t)n * sizeof *t->rsorted);
+    if (n) qsort(t->rsorted, n, sizeof *t->rsorted, rimg_cmp);
     return true;
 }
 
@@ -1116,10 +676,48 @@ static Tables *read_module(Res *r, Mod *m, SymModule id)
     t->debug_path = r->s_empty;
     t->install_name = r->s_empty;
     t->error = r->s_empty;
+    ImgCtx c;
+    ctx_init(r, &c);
+    const char *path = load_str((const char *const *)&m->path);
+    const char *mname = load_str((const char *const *)&m->name);
+    arena_reset(&r->scratch);
     bool ok;
-    if (m->desc_flags & SYM_DESC_SHARED_CACHE) ok = read_region(r, m, id, t);
-    else if (atomic_load_acquire_u32(&m->container)) ok = read_cache_image(r, m, t);
-    else ok = read_file_module(r, m, t);
+    if (m->desc_flags & SYM_DESC_SHARED_CACHE) {
+        const ImgFormat *f = kind_format(m);
+        ImgRegionIn in = { id, path, mname, m->key == KEY_ID ? &m->id : NULL, 0 };
+        t->fmt = f;
+        if (f->read_region) ok = f->read_region(fmt_state(r, f), &c, &in, t) && region_sort(t);
+        else { t->source = SYM_SOURCE_NONE; ok = true; }
+    } else if (atomic_load_acquire_u32(&m->container)) {
+        Mod *reg = mod_get(r, atomic_load_acquire_u32(&m->container));
+        uint32_t index = atomic_load_acquire_u32(&m->cache_index);
+        const ImgFormat *f = kind_format(reg);
+        ImgRegionIn in = { atomic_load_acquire_u32(&m->container), load_str((const char *const *)&reg->path), mname,
+                           reg->key == KEY_ID ? &reg->id : NULL, index };
+        t->fmt = f;
+        if (f->read_region_image) ok = f->read_region_image(fmt_state(r, f), &c, &in, t);
+        else { t->source = SYM_SOURCE_NONE; ok = true; }
+    } else {
+        /* by the id's kind; a module known by path only by the file's head */
+        const ImgFormat *f = m->key == KEY_ID ? kind_format(m) : img_format_probe_file(path);
+        if (!f) f = img_format_native();
+        const ImgId *expect = NULL;
+        if (m->key == KEY_ID) expect = &m->id;
+        else if (m->pinned) expect = &m->pinned_id;
+        ImgFileIn in = { path, mname, expect };
+        t->fmt = f;
+        t->read_without_path = !*path;
+        ok = f->read_file(fmt_state(r, f), &c, &in, t);
+        if (m->key != KEY_ID && !m->pinned && t->found_id.kind != IMG_ID_NONE) {
+            m->pinned_id = t->found_id;
+            m->pinned = true;
+        }
+        if (ok) {
+            m->debug_key = t->debug_key;
+            m->debug_name = t->debug_name;
+        }
+    }
+    arena_reset(&r->scratch);
     if (!ok) { tables_free(r, t); return NULL; }
     return t;
 }
@@ -1132,35 +730,44 @@ static bool path_listed(const char *const *paths, uint32_t n, const char *p)
     return false;
 }
 
-/* After a search-path change: re-index, then queue the modules whose dSYM
- * may change (plan 4.8 Late loading). Never the shared cache. */
+/* After a search-path change: re-index, then queue the modules whose debug
+ * information may change. Never the shared cache.
+ * find_debug (with binary_path NULL: only the search paths) may touch files,
+ * for PE the symbol-store layout, so it runs here without q_lock. This is the
+ * worker, the only thread that writes a module's debug_key and debug_name and
+ * publishes its tables. Trim may free the tables meanwhile, so only their
+ * address is compared here, never read: the format and the answers so far come
+ * from the module, and the state is checked again under q_lock. */
 static void handle_paths(Res *r, const char *const *paths, uint32_t npaths)
 {
     idx_rebuild(r, paths, npaths);
-    pthread_mutex_lock(&r->q_lock);
+    ImgCtx c;
+    ctx_init(r, &c);
     uint32_t n = atomic_load_acquire_u32(&r->count);
     for (SymModule id = 1; id <= n; id++) {
         Mod *m = mod_get(r, id);
         if ((m->desc_flags & SYM_DESC_SHARED_CACHE) || atomic_load_acquire_u32(&m->container)) continue;
-        Tables *t = tables_of(m);
-        if (!t || t == &r->empty || t == &r->oom || m->inq || atomic_load_acquire_u32(&m->state) != SYM_STATE_DONE)
-            continue;
-        const uint8_t *u = m->key == KEY_UUID ? m->uuid : m->pinned ? m->pinned_uuid : NULL;
-        if (!u) continue;
+        const Tables *t = tables_of(m);
+        const ImgFormat *f = atomic_load_acquire_ptr((void *const *)&m->fmt);
+        if (!t || t == &r->empty || t == &r->oom || !f || m->debug_key.kind == IMG_ID_NONE) continue;
         bool want;
-        if (atomic_load_acquire_u32(&m->source) == SYM_SOURCE_DSYM)
-        {
-            const char *sp = load_str((const char *const *)&m->dsym_sp);
+        if (*load_str((const char *const *)&m->debug_path)) {
+            const char *sp = load_str((const char *const *)&m->debug_sp);
             want = sp && !path_listed(paths, npaths, sp);
+        } else {
+            char found[PATH_CAP];
+            const char *fsp = NULL;
+            want = f->find_debug(fmt_state(r, f), &c, NULL, &m->debug_key, m->debug_name, found, sizeof found, &fsp);
         }
-        else
-            want = idx_find(r, u) != NULL;
         if (!want) continue;
-        m->reread = true;
-        atomic_store_release_u32(&m->state, SYM_STATE_QUEUED);
-        q_push(r, id, false);
+        os_mutex_lock(&r->q_lock);
+        if (tables_of(m) == t && !m->inq && atomic_load_acquire_u32(&m->state) == SYM_STATE_DONE) {
+            m->reread = true;
+            atomic_store_release_u32(&m->state, SYM_STATE_QUEUED);
+            q_push(r, id, false);
+        }
+        os_mutex_unlock(&r->q_lock);
     }
-    pthread_mutex_unlock(&r->q_lock);
 }
 
 /* q_lock held. */
@@ -1172,7 +779,8 @@ static void publish(Res *r, SymModule id, Mod *m, Tables *t)
     store_str(&m->debug_path, t->debug_path);
     store_str(&m->error, t->error);
     store_str(&m->install_name, t->install_name);
-    store_str(&m->dsym_sp, t->dsym_sp);
+    store_str(&m->debug_sp, t->debug_sp);
+    if (t->fmt) atomic_store_release_ptr((void **)&m->fmt, (void *)t->fmt);
     m->read_without_path = t->read_without_path;
     Tables *old = tables_of(m);
     atomic_store_release_ptr((void **)&m->tables, t);
@@ -1189,36 +797,36 @@ static void publish(Res *r, SymModule id, Mod *m, Tables *t)
 static void *worker_main(void *arg)
 {
     Res *r = arg;
-    pthread_mutex_lock(&r->q_lock);
+    os_mutex_lock(&r->q_lock);
     while (!r->stop) {
         if (r->paths_dirty) {
             const char *snap[MAX_PATHS];
             uint32_t n = r->npaths;
             memcpy(snap, r->paths, n * sizeof *snap);
             r->paths_dirty = false;
-            pthread_mutex_unlock(&r->q_lock);
+            os_mutex_unlock(&r->q_lock);
             handle_paths(r, snap, n);
-            pthread_mutex_lock(&r->q_lock);
+            os_mutex_lock(&r->q_lock);
             continue;
         }
         SymModule id = r->qhead;
-        if (!id) { pthread_cond_wait(&r->q_cond, &r->q_lock); continue; }
+        if (!id) { os_cond_wait(&r->q_cond, &r->q_lock); continue; }
         Mod *m = mod_get(r, id);
         q_unlink(r, id);
         m->trim_mark = false;
         m->reread = false;
         atomic_store_release_u32(&m->state, SYM_STATE_READING);
-        pthread_mutex_unlock(&r->q_lock);
+        os_mutex_unlock(&r->q_lock);
 
         Tables *t = read_module(r, m, id);
         if (r->read_hook) r->read_hook(r->read_hook_user, id);
         if (t && t->learned_path) {
-            pthread_mutex_lock(&r->reg_lock);
+            os_mutex_lock(&r->reg_lock);
             learn_path(r, m, id, t->learned_path);
-            pthread_mutex_unlock(&r->reg_lock);
+            os_mutex_unlock(&r->reg_lock);
         }
 
-        pthread_mutex_lock(&r->q_lock);
+        os_mutex_lock(&r->q_lock);
         bool published = false;
         if (m->trim_mark || r->stop || !t) {
             /* trimmed while read (or out of memory): nothing of it appears */
@@ -1240,11 +848,11 @@ static void *worker_main(void *arg)
             published = true;
         }
         if (published) bump_generation(r);
-        pthread_mutex_unlock(&r->q_lock);
+        os_mutex_unlock(&r->q_lock);
         if (published && r->notify) r->notify(r->user);
-        pthread_mutex_lock(&r->q_lock);
+        os_mutex_lock(&r->q_lock);
     }
-    pthread_mutex_unlock(&r->q_lock);
+    os_mutex_unlock(&r->q_lock);
     return NULL;
 }
 
@@ -1259,15 +867,16 @@ static void frame_str(const char *s, const char **p, uint32_t *len)
 /* q is the offset to look up (already return-address adjusted). */
 static SymStatus lookup_tables(Res *r, Mod *m, const Tables *t, uint64_t q, SymLookup *out)
 {
-    if (t->has_dsym) {
-        DsymFrame f[DSYM_MAX_FRAMES];
+    if (t->debug_ops) {
+        ImgFrame f[IMG_MAX_FRAMES];
         bool trunc = false;
-        int n = dsym_lookup_ex(&t->dsym, q, f, SYM_INLINE_MAX < DSYM_MAX_FRAMES ? SYM_INLINE_MAX : DSYM_MAX_FRAMES, &trunc);
+        int n = t->debug_ops->lookup(t->debug, q, f, SYM_INLINE_MAX < IMG_MAX_FRAMES ? SYM_INLINE_MAX : IMG_MAX_FRAMES, &trunc);
         if (n > 0) {
             uint64_t fs = f[n - 1].func_start;
             const Func *fe = func_exact(t, fs);
-            /* plan 4.8 Names: the symbol table (the dSYM's first, read into
-             * funcs), then DWARF's name, then module+0x<start> */
+            /* Names (symbols.h): the symbol table (the debug file's first, read
+             * into funcs), then the debug information's name, then
+             * module+0x<start> */
             const char *real;
             bool synthetic = false;
             if (fe && !(fe->flags & SYM_FRAME_SYNTHETIC)) real = fe->name;
@@ -1396,11 +1005,8 @@ static SymStatus r_leaf_state(Symbols *s, SymModule id, uint64_t offset, uint32_
         if (!t) { request(r, ri->id, im); return SYM_PENDING; }
         offset -= ri->start;
     }
-    switch (unwind_state(&t->leaf, offset)) {
-    case UNWIND_FRAME: *state = SYM_LEAF_FRAME; break;
-    case UNWIND_LINK:  *state = SYM_LEAF_LINK; break;
-    default: break;
-    }
+    /* the empty and out-of-memory tables have no format: unknown */
+    if (t->fmt && t->fmt->leaf_state) *state = t->fmt->leaf_state(t, offset);
     return SYM_RESOLVED;
 }
 
@@ -1424,8 +1030,17 @@ static bool str_eq(const char *a, const char *b, size_t bl)
     return istr_len(a) == bl && memcmp(a, b, bl) == 0;
 }
 
-/* The first listed image with this install name. 0 none, -1 pending. */
-static int64_t find_install(Ictx *c, const char *name, size_t len)
+/* Whether a library name (len bytes) read by format f names this install
+ * name: the format's rule, else byte-exact. */
+static bool lib_match(const ImgFormat *f, const char *name, size_t len, const char *install_name)
+{
+    if (f && f->library_match) return f->library_match(name, len, install_name);
+    return str_eq(install_name, name, len);
+}
+
+/* The first listed image with this install name (as format f wrote it). 0
+ * none, -1 pending. */
+static int64_t find_install(Ictx *c, const ImgFormat *f, const char *name, size_t len)
 {
     for (uint32_t i = 0; i < c->n; i++) {
         Mod *m = mod_get(c->r, c->images[i]);
@@ -1433,35 +1048,26 @@ static int64_t find_install(Ictx *c, const char *name, size_t len)
         if (!t) { need(c, c->images[i], m); return -1; }
         if (m->desc_flags & SYM_DESC_SHARED_CACHE) {
             for (uint32_t k = 0; k < t->nrimgs; k++)
-                if (str_eq(t->rimgs[k].install_name, name, len)) return t->rimgs[k].id;
+                if (lib_match(f, name, len, t->rimgs[k].install_name)) return t->rimgs[k].id;
             continue;
         }
-        if (str_eq(t->install_name, name, len)) return c->images[i];
+        if (lib_match(f, name, len, t->install_name)) return c->images[i];
     }
     return 0;
 }
 
-static bool export_find(const Tables *t, const char *sym, size_t len, MachOExport *e)
-{
-    if (!t->exports) return false;
-    MachO shim;
-    memset(&shim, 0, sizeof shim);
-    shim.exports = t->exports;
-    shim.exports_size = t->exports_size;
-    return macho_export_find(&shim, sym, len, e);
-}
-
-/* raw: the name as the export trie has it (with the underscore). */
+/* raw: the name as the export table has it (with the format's symbol prefix). */
 static SymStatus export_in(Ictx *c, SymModule img, const char *raw, size_t len, uint32_t depth, SymRange *out)
 {
     if (depth > IMPORT_DEPTH) return SYM_NO_FUNC;
     Mod *m = mod_get(c->r, img);
     Tables *t = tables_of(m);
     if (!t) { need(c, img, m); return SYM_PENDING; }
-    MachOExport e;
-    if (export_find(t, raw, len, &e)) {
-        if (!e.reexport) {
-            if (e.kind == MACHO_EXPORT_ABSOLUTE) return SYM_NO_FUNC;
+    ImgExport e;
+    /* the empty and out-of-memory tables have no format: no exports */
+    if (t->fmt && t->fmt->export_find && t->fmt->export_find(t, raw, len, &e)) {
+        if (e.kind != IMG_EXPORT_REEXPORT) {
+            if (e.kind == IMG_EXPORT_ABSOLUTE) return SYM_NO_FUNC;
             SymLookup lk;
             SymStatus st = lookup_tables(c->r, m, t, e.offset, &lk);
             out->module = img;
@@ -1475,18 +1081,16 @@ static SymStatus export_in(Ictx *c, SymModule img, const char *raw, size_t len, 
             }
             return SYM_RESOLVED;
         }
-        if (e.reexport_ordinal == 0 || e.reexport_ordinal > t->nlibs) return SYM_NO_FUNC;
-        const char *ln = t->libs[e.reexport_ordinal - 1].name;
-        int64_t target = find_install(c, ln, istr_len(ln));
+        int64_t target = find_install(c, t->fmt, e.reexport_library, e.reexport_library_len);
         if (target < 0) return SYM_PENDING;
         if (target == 0) return SYM_NO_FUNC;
-        if (e.reexport_name_len) return export_in(c, (SymModule)target, e.reexport_name, e.reexport_name_len, depth + 1, out);
+        if (e.reexport_name) return export_in(c, (SymModule)target, e.reexport_name, e.reexport_name_len, depth + 1, out);
         return export_in(c, (SymModule)target, raw, len, depth + 1, out);
     }
     bool pend = false;
     for (uint32_t i = 0; i < t->nlibs; i++) {
         if (!t->libs[i].reexport) continue;
-        int64_t target = find_install(c, t->libs[i].name, istr_len(t->libs[i].name));
+        int64_t target = find_install(c, t->fmt, t->libs[i].name, istr_len(t->libs[i].name));
         if (target < 0) { pend = true; continue; }
         if (target == 0) continue;
         SymStatus st = export_in(c, (SymModule)target, raw, len, depth + 1, out);
@@ -1503,7 +1107,8 @@ static SymStatus import_raw(Ictx *c, SymModule from, uint32_t kind, const char *
     case SYM_LIB_SELF:
         return export_in(c, from, raw, len, 0, out);
     case SYM_LIB_NAMED: {
-        int64_t t = find_install(c, library, strlen(library));
+        /* the library as the importing image's format writes it */
+        int64_t t = find_install(c, mod_format(mod_get(c->r, from)), library, strlen(library));
         if (t < 0) return SYM_PENDING;
         return t ? export_in(c, (SymModule)t, raw, len, 0, out) : SYM_NO_FUNC;
     }
@@ -1513,7 +1118,7 @@ static SymStatus import_raw(Ictx *c, SymModule from, uint32_t kind, const char *
             if (m->desc_flags & SYM_DESC_SHARED_CACHE) continue; /* cache images are dylibs */
             Tables *t = tables_of(m);
             if (!t) { need(c, c->images[i], m); return SYM_PENDING; }
-            if (t->filetype == MACHO_FILE_EXECUTE) return export_in(c, c->images[i], raw, len, 0, out);
+            if (t->flags & IMG_TABLES_EXECUTABLE) return export_in(c, c->images[i], raw, len, 0, out);
         }
         return SYM_NO_FUNC;
     default: { /* SYM_LIB_FLAT */
@@ -1549,14 +1154,18 @@ static SymStatus r_resolve_import(Symbols *s, const SymModule *images, uint32_t 
         return SYM_INVALID;
     for (uint32_t i = 0; i < image_count; i++) if (!mod_get(r, images[i])) return SYM_INVALID;
     Ictx c = { r, images, image_count, 0 };
-    /* the trie has the raw name: try with the underscore put back, then as given */
+    /* the export table has the raw name: try with the importing image's
+     * format's prefix put back ("_" Mach-O), then as given */
+    const char *pre = mod_format(mod_get(r, from))->symbol_prefix;
+    size_t pl = pre ? strlen(pre) : 0;
     size_t sl = strlen(symbol);
+    if (!pl) return import_raw(&c, from, kind, library, symbol, sl, out);
     char buf[1024];
-    char *raw = sl + 2 <= sizeof buf ? buf : malloc(sl + 2);
+    char *raw = sl + pl + 1 <= sizeof buf ? buf : malloc(sl + pl + 1);
     if (!raw) return SYM_NO_FUNC;
-    raw[0] = '_';
-    memcpy(raw + 1, symbol, sl + 1);
-    SymStatus st = import_raw(&c, from, kind, library, raw, sl + 1, out);
+    memcpy(raw, pre, pl);
+    memcpy(raw + pl, symbol, sl + 1);
+    SymStatus st = import_raw(&c, from, kind, library, raw, sl + pl, out);
     if (st == SYM_NO_FUNC) st = import_raw(&c, from, kind, library, symbol, sl, out);
     if (raw != buf) free(raw);
     return st;
@@ -1574,11 +1183,6 @@ static uint32_t r_module_count(const Symbols *s)
     return atomic_load_acquire_u32(&((const Res *)s)->count);
 }
 
-static bool is_system_path(const char *p)
-{
-    return strncmp(p, "/System/", 8) == 0 || strncmp(p, "/usr/lib/", 9) == 0;
-}
-
 static int r_module_info(const Symbols *s, SymModule id, SymModuleInfo *out)
 {
     Res *r = (Res *)s;
@@ -1590,17 +1194,21 @@ static int r_module_info(const Symbols *s, SymModule id, SymModuleInfo *out)
     frame_str(load_str((const char *const *)&m->debug_path), &out->debug_path, &out->debug_path_len);
     frame_str(load_str((const char *const *)&m->error), &out->error, &out->error_len);
     frame_str(load_str((const char *const *)&m->install_name), &out->install_name, &out->install_name_len);
-    memcpy(out->uuid, m->uuid, 16);
+    if (m->key == KEY_ID) {
+        memcpy(out->id, m->id.b, m->id.len);
+        out->id_kind = m->id.kind;
+        out->id_len = m->id.len;
+    }
     out->size = m->size;
     out->container = atomic_load_acquire_u32(&m->container);
     out->state = atomic_load_acquire_u32(&m->state);
     out->source = atomic_load_acquire_u32(&m->source);
     out->function_count = atomic_load_acquire_u32(&m->function_count);
     uint32_t f = atomic_load_acquire_u32(&m->mflags);
-    if (m->key == KEY_UUID) f |= SYM_MODULE_UUID_KNOWN;
+    if (out->id_kind != MODULE_ID_NONE) f |= SYM_MODULE_ID_KNOWN;
     if (m->desc_flags & SYM_DESC_SHARED_CACHE) f |= SYM_MODULE_CACHE_REGION | SYM_MODULE_SYSTEM;
     if (out->container) f |= SYM_MODULE_SHARED_CACHE | SYM_MODULE_SYSTEM;
-    if (is_system_path(out->path)) f |= SYM_MODULE_SYSTEM;
+    if (mod_format(m)->is_system_path(out->path)) f |= SYM_MODULE_SYSTEM;
     out->flags = f;
     return 1;
 }
@@ -1613,14 +1221,14 @@ static int r_add_search_path(Symbols *s, const char *path)
     if (!path || !*path) return 0;
     const char *p = intern(r, path, strlen(path));
     if (!p) return 0;
-    pthread_mutex_lock(&r->q_lock);
+    os_mutex_lock(&r->q_lock);
     int ok = r->npaths < MAX_PATHS && !path_listed(r->paths, r->npaths, p);
     if (ok) {
         r->paths[r->npaths++] = p;
         r->paths_dirty = true;
-        pthread_cond_signal(&r->q_cond);
+        os_cond_signal(&r->q_cond);
     }
-    pthread_mutex_unlock(&r->q_lock);
+    os_mutex_unlock(&r->q_lock);
     if (ok) bump_generation(r);
     return ok;
 }
@@ -1631,18 +1239,18 @@ static int r_remove_search_path(Symbols *s, const char *path)
     if (!path) return 0;
     const char *p = intern(r, path, strlen(path));
     if (!p) return 0;
-    pthread_mutex_lock(&r->q_lock);
+    os_mutex_lock(&r->q_lock);
     int ok = 0;
     for (uint32_t i = 0; i < r->npaths; i++) {
         if (r->paths[i] != p) continue;
         memmove(&r->paths[i], &r->paths[i + 1], (r->npaths - i - 1) * sizeof *r->paths);
         r->npaths--;
         r->paths_dirty = true;
-        pthread_cond_signal(&r->q_cond);
+        os_cond_signal(&r->q_cond);
         ok = 1;
         break;
     }
-    pthread_mutex_unlock(&r->q_lock);
+    os_mutex_unlock(&r->q_lock);
     if (ok) bump_generation(r);
     return ok;
 }
@@ -1656,7 +1264,7 @@ static void r_trim(Symbols *s, const SymModule *keep, uint32_t keep_count)
     uint8_t *mark = calloc((size_t)n + 1, 1); /* transient, not session data */
     if (!mark) return;
     for (uint32_t i = 0; i < keep_count; i++) if (keep && keep[i] && keep[i] <= n) mark[keep[i]] = 1;
-    pthread_mutex_lock(&r->q_lock);
+    os_mutex_lock(&r->q_lock);
     for (SymModule id = 1; id <= n; id++) {
         Mod *m = mod_get(r, id);
         uint32_t ct = atomic_load_acquire_u32(&m->container);
@@ -1681,7 +1289,7 @@ static void r_trim(Symbols *s, const SymModule *keep, uint32_t keep_count)
         r->retired = t->next;
         tables_free(r, t);
     }
-    pthread_mutex_unlock(&r->q_lock);
+    os_mutex_unlock(&r->q_lock);
     free(mark);
     bump_generation(r);
 }
@@ -1691,11 +1299,11 @@ static void r_trim(Symbols *s, const SymModule *keep, uint32_t keep_count)
 static void r_destroy(Symbols *s)
 {
     Res *r = (Res *)s;
-    pthread_mutex_lock(&r->q_lock);
+    os_mutex_lock(&r->q_lock);
     r->stop = true;
-    pthread_cond_broadcast(&r->q_cond);
-    pthread_mutex_unlock(&r->q_lock);
-    pthread_join(r->worker, NULL);
+    os_cond_broadcast(&r->q_cond);
+    os_mutex_unlock(&r->q_lock);
+    os_thread_join(&r->worker);
     uint32_t n = r->count;
     for (SymModule id = 1; id <= n; id++) tables_free(r, mod_get(r, id)->tables);
     while (r->retired) {
@@ -1703,16 +1311,16 @@ static void r_destroy(Symbols *s)
         r->retired = t->next;
         tables_free(r, t);
     }
-    for (uint32_t i = 0; i < r->ncaches; i++) shared_cache_close(r->caches[i].c);
+    for (uint32_t i = 0; i < img_format_count(); i++) img_format_at(i)->destroy(r->fmt_st[i]);
     arena_release(&r->arena);
     arena_release(&r->strs);
     arena_release(&r->scratch);
     arena_release(&r->idx_arena);
-    pthread_mutex_destroy(&r->reg_lock);
-    pthread_mutex_destroy(&r->str_lock);
-    pthread_mutex_destroy(&r->q_lock);
-    pthread_mutex_destroy(&r->gen_lock);
-    pthread_cond_destroy(&r->q_cond);
+    os_mutex_destroy(&r->reg_lock);
+    os_mutex_destroy(&r->str_lock);
+    os_mutex_destroy(&r->q_lock);
+    os_mutex_destroy(&r->gen_lock);
+    os_cond_destroy(&r->q_cond);
     free(r);
 }
 
@@ -1753,19 +1361,23 @@ Symbols *symbols_create(SymNotifyFn notify, void *user)
         r->oom.debug_path = r->oom.install_name = r->s_empty;
         r->oom.error = r->s_oom;
     }
+    /* the formats' private state, before the worker starts */
+    for (uint32_t i = 0; ok && i < img_format_count(); i++) ok = (r->fmt_st[i] = img_format_at(i)->create()) != NULL;
     if (ok) {
-        pthread_mutex_init(&r->reg_lock, NULL);
-        pthread_mutex_init(&r->str_lock, NULL);
-        pthread_mutex_init(&r->q_lock, NULL);
-        pthread_mutex_init(&r->gen_lock, NULL);
-        pthread_cond_init(&r->q_cond, NULL);
-        if (pthread_create(&r->worker, NULL, worker_main, r) == 0) return &r->base;
-        pthread_mutex_destroy(&r->reg_lock);
-        pthread_mutex_destroy(&r->str_lock);
-        pthread_mutex_destroy(&r->q_lock);
-        pthread_mutex_destroy(&r->gen_lock);
-        pthread_cond_destroy(&r->q_cond);
+        /* init in order; on a failure destroy what was made */
+        bool m0 = os_mutex_init(&r->reg_lock);
+        bool m1 = m0 && os_mutex_init(&r->str_lock);
+        bool m2 = m1 && os_mutex_init(&r->q_lock);
+        bool m3 = m2 && os_mutex_init(&r->gen_lock);
+        bool c0 = m3 && os_cond_init(&r->q_cond);
+        if (c0 && os_thread_start(&r->worker, worker_main, r)) return &r->base;
+        if (c0) os_cond_destroy(&r->q_cond);
+        if (m3) os_mutex_destroy(&r->gen_lock);
+        if (m2) os_mutex_destroy(&r->q_lock);
+        if (m1) os_mutex_destroy(&r->str_lock);
+        if (m0) os_mutex_destroy(&r->reg_lock);
     }
+    for (uint32_t i = 0; i < img_format_count(); i++) if (r->fmt_st[i]) img_format_at(i)->destroy(r->fmt_st[i]);
     if (r->arena.first) arena_release(&r->arena);
     if (r->strs.first) arena_release(&r->strs);
     if (r->scratch.first) arena_release(&r->scratch);
@@ -1777,8 +1389,8 @@ Symbols *symbols_create(SymNotifyFn notify, void *user)
 void resolver_set_read_hook(Symbols *s, void (*fn)(void *user, SymModule id), void *user)
 {
     Res *r = (Res *)s;
-    pthread_mutex_lock(&r->q_lock); /* the worker reads the hook after taking a module under this lock */
+    os_mutex_lock(&r->q_lock); /* the worker reads the hook after taking a module under this lock */
     r->read_hook = fn;
     r->read_hook_user = user;
-    pthread_mutex_unlock(&r->q_lock);
+    os_mutex_unlock(&r->q_lock);
 }

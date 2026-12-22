@@ -1,4 +1,4 @@
-/* R3 spike: read the macOS dyld shared cache files directly, find an image, dump its segments,
+/* Shared-cache spike (docs/research/shared-cache.md): read the macOS dyld shared cache files directly, find an image, dump its segments,
  * symbol table and look for a symbol by name or address. Throwaway. No root needed.
  * Build: cc -O1 -o /tmp/dsc_spike tools/spike/dsc_spike.c
  * Usage: dsc_spike [-v] <install-name> [addr-hex | symbol-substring]

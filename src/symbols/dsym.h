@@ -8,8 +8,7 @@
 #include "base/arena.h"
 #include "symbols/macho.h"
 
-/* dSYM lookup and DWARF function/inlining tables (plan 3.5 bullets 1 and 4,
- * 4.8). Our own parser; no dwarf library, no <mach-o/...> headers.
+/* dSYM lookup and DWARF function/inlining tables. Our own parser; no dwarf library, no <mach-o/...> headers.
  *
  * The file is untrusted input. Every offset, length and count read from it is
  * checked against the section it points into; a damaged unit is skipped and
@@ -131,7 +130,7 @@ typedef struct {
     bool       _open;
 } Dsym;
 
-/* Notes for the resolver (T3f).
+/* Notes for the resolver.
  * - want->cputype 0 means the host CPU: a Rosetta x86_64 module's dSYM then
  *   reports DSYM_ERR_MISMATCH. Pass the module's cputype.
  * - image_base is the vmaddr of the segment named __TEXT (a dSYM's __TEXT may
@@ -144,8 +143,8 @@ typedef struct {
  *   actually parsed, counted per pass, are capped at 16 times the section
  *   plus 1 MiB (units past it are bad). One table per unit costs 2x the section.
  * - MachO.image_base (macho.c: __TEXT with fileoff 0) is wrong for a dSYM,
- *   whose __TEXT may start at a nonzero file offset: T3d/T3f must not use it
- *   for dSYMs. Use Dsym.image_base.
+ *   whose __TEXT may start at a nonzero file offset: the resolver must not use
+ *   it for dSYMs. Use Dsym.image_base.
  *
  * Open the DWARF file of a dSYM. want is passed to macho_open (fat slice
  * choice); want->uuid is the UUID the dSYM must have: DSYM_ERR_MISMATCH when
@@ -164,7 +163,7 @@ int dsym_lookup_ex(const Dsym *d, uint64_t offset, DsymFrame *out, int cap, bool
 int dsym_lookup(const Dsym *d, uint64_t offset, DsymFrame *out, int cap);
 
 /* Replace every string dsym_lookup and syms can return (names, source and
- * declaration paths, symbol names) by fn(user, s): the resolver (T3f) points
+ * declaration paths, symbol names) by fn(user, s): the resolver points
  * them at its interned copies, which outlive the Dsym. fn returns NULL when
  * out of memory; dsym_map_strings then returns false and the Dsym must be
  * closed. Not thread-safe: run it before the Dsym is shared. */

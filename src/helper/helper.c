@@ -1,15 +1,12 @@
 #include "helper/helper.h"
 
-#include <errno.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
+#include "base/os_proc.h"
+#include "base/os_thread.h"
+#include "base/os_time.h"
 #include "ipc/protocol.h"
 #include "ipc/transport.h"
 
@@ -26,6 +23,7 @@ typedef char helper_assert_queue_min[IPC_QUEUE_MIN >= RECORD_SIZE_MAX + sizeof(E
 
 typedef struct {
     IpcConn   conn;
+    const OsUser *user; /* the connection's (ipc_peer_is_user): launch identity, belongs */
     bool      hello_done;
     Backend  *b;
     bool      launched;
@@ -36,70 +34,80 @@ typedef struct {
     uint64_t  last_time; /* time_ns of the last record polled, for synthesized events */
     bool      stopped; /* EVENT_CAPTURE_STOPPED is queued: the capture is over */
     /* Every target this connection launched (kill_target only), owned past
-     * its capture's end and kept unreaped while it may still be signalled (so
-     * its pid cannot be reused): the disconnect SIGTERMs each and reaps it. One
-     * that exited by itself is reaped and dropped at the next launch. */
-    uint32_t  owned[OWNED_MAX];
+     * its capture's end so its pid cannot be reused while it may still be
+     * ended: an unreaped child on POSIX, an open handle on Windows. The
+     * disconnect ends each and waits for it. One that exited by itself is
+     * dropped at the next launch. */
+    OsProc    owned[OWNED_MAX];
     int       nowned;
 } Client;
 
-/* Launched targets no connection owns any more (they outlived the
+/* POSIX: launched targets no connection owns any more (they outlived the
  * disconnect's SIGTERM and short wait): reaped whenever they exit, never
- * signalled again. At most PENDING_MAX; beyond that a pid
- * is dropped and stays a zombie for the helper's lifetime. */
+ * signalled again. At most PENDING_MAX; beyond that a pid is dropped and
+ * stays a zombie for the helper's lifetime. Windows has no pending list: a
+ * handle needs no reaping and is closed (os_proc_release). */
 #define PENDING_MAX 64
-static uint32_t g_pending[PENDING_MAX];
-static int      g_npending;
+static OsProc g_pending[PENDING_MAX];
+static int    g_npending;
 
-static bool try_reap(uint32_t pid)
+/* Has p ended? EXITED (reaped, handle closed) or GONE both count. */
+static bool proc_done(OsProc *p)
 {
-    int st;
-    pid_t r;
-    do r = waitpid((pid_t)pid, &st, WNOHANG); while (r < 0 && errno == EINTR);
-    return r == (pid_t)pid || (r < 0 && errno == ECHILD);
+    return os_proc_wait(p, 0, NULL) != OS_PROC_RUNNING;
 }
 
 static void reap_pending(void)
 {
     for (int i = 0; i < g_npending;) {
-        if (try_reap(g_pending[i])) g_pending[i] = g_pending[--g_npending];
+        if (proc_done(&g_pending[i])) g_pending[i] = g_pending[--g_npending];
         else i++;
     }
 }
 
-static void reap_later(uint32_t pid)
+static void reap_later(OsProc *p)
 {
-    if (pid == 0 || try_reap(pid)) return;
-    if (g_npending < PENDING_MAX) g_pending[g_npending++] = pid;
+#ifdef _WIN32
+    os_proc_release(p); /* still running: let it go */
+#else
+    if (proc_done(p)) return;
+    if (g_npending < PENDING_MAX) g_pending[g_npending++] = *p;
+#endif
 }
 
-/* Reap and drop owned targets that have exited by themselves. */
+/* Drop owned targets that have exited by themselves (reaped). */
 static void prune_owned(Client *cl)
 {
     for (int i = 0; i < cl->nowned;) {
-        if (try_reap(cl->owned[i])) cl->owned[i] = cl->owned[--cl->nowned];
+        if (proc_done(&cl->owned[i])) cl->owned[i] = cl->owned[--cl->nowned];
         else i++;
     }
 }
 
-/* Disconnect (plan 4.6): SIGTERM every target this connection launched, each
- * still unreaped (its pid cannot have been reused), then reap them, waiting up
- * to 0.5 s in all; one still running then goes to the pending list. */
-static void release_owned(Client *cl, const HelperConfig *cfg)
+/* Disconnect: end every target this connection launched, each
+ * still owned (its pid cannot have been reused): SIGTERM on POSIX,
+ * TerminateProcess on Windows. Then wait for them, up to 0.5 s in all; one
+ * still running then goes to the pending list (POSIX) or is let go
+ * (Windows). Returns how many were still running. */
+static int release_owned(Client *cl, const HelperConfig *cfg)
 {
     int n = cl->nowned;
     cl->nowned = 0;
-    if (!cfg->kill_target) return;
-    for (int i = 0; i < n; i++) kill((pid_t)cl->owned[i], SIGTERM);
+    if (!cfg->kill_target) {
+        for (int i = 0; i < n; i++) os_proc_release(&cl->owned[i]);
+        return 0;
+    }
+    for (int i = 0; i < n; i++) os_proc_terminate(&cl->owned[i]);
     for (int t = 0; t < 50; t++) {
         for (int i = 0; i < n;) {
-            if (try_reap(cl->owned[i])) cl->owned[i] = cl->owned[--n];
+            if (proc_done(&cl->owned[i])) cl->owned[i] = cl->owned[--n];
             else i++;
         }
-        if (n == 0) return;
-        usleep(10 * 1000);
+        if (n == 0) return 0;
+        os_sleep_ms(10);
     }
-    for (int i = 0; i < n; i++) reap_later(cl->owned[i]);
+    for (int i = 0; i < n; i++) reap_later(&cl->owned[i]);
+    return n;
 }
 
 static bool droppable(uint16_t type)
@@ -272,12 +280,27 @@ static bool valid_rate_flags(uint32_t rate, uint32_t flags)
     return rate >= RATE_HZ_MIN && rate <= RATE_HZ_MAX && (flags & ~(uint32_t)CAPTURE_FLAGS_ALL) == 0;
 }
 
-/* T5g: name the failing call of a refused launch or attach on stderr. */
+/* Name the failing call of a refused launch or attach on stderr. */
 static void say_start_error(const HelperConfig *cfg, const Client *cl, const char *what, int status)
 {
     char why[256] = "";
     if (cfg->start_error && cl->b) cfg->start_error(cl->b, why, sizeof why);
     if (why[0]) fprintf(stderr, "profiler-helper: %s failed (status %d): %s\n", what, status, why);
+}
+
+/* Own the target b just launched (kill_target). */
+static void take_target(Client *cl, const HelperConfig *cfg, uint32_t pid)
+{
+    OsProc p;
+    bool ok;
+    if (cfg->target_proc) ok = cfg->target_proc(cl->b, pid, &p);
+#ifdef _WIN32
+    else ok = false; /* a bare pid is never opened here: it may have been reused */
+#else
+    else ok = os_proc_adopt(pid, &p) == OS_OK;
+#endif
+    if (ok) cl->owned[cl->nowned++] = p;
+    else fprintf(stderr, "profiler-helper: target %u is not owned; it will not be ended with the GUI\n", pid);
 }
 
 static bool handle_launch(Client *cl, const HelperConfig *cfg, const RecordHeader *h)
@@ -316,9 +339,8 @@ static bool handle_launch(Client *cl, const HelperConfig *cfg, const RecordHeade
         spec.cwd = vec[1];
         spec.argv = &vec[2];
         spec.envp = (const char *const *)&vec[2 + m->argc + 1];
-        spec.uid = cfg->uid;
-        spec.gid = cfg->gid;
-        CaptureConfig cc = { m->rate_hz, m->flags };
+        spec.user = cl->user;
+        CaptureConfig cc = { m->rate_hz, m->flags, cl->user };
         if (capture_busy(cl)) { status = BACKEND_ERR_STATE; goto reply; }
         if (cfg->kill_target) {
             prune_owned(cl);
@@ -336,9 +358,7 @@ static bool handle_launch(Client *cl, const HelperConfig *cfg, const RecordHeade
         else {
             cl->launched = true;
             cl->target_pid = pid;
-            if (cfg->kill_target) {
-                cl->owned[cl->nowned++] = pid; /* room checked before the launch */
-            }
+            if (cfg->kill_target) take_target(cl, cfg, pid); /* room checked before the launch */
         }
     }
 reply:
@@ -353,18 +373,18 @@ static bool handle_attach(Client *cl, const HelperConfig *cfg, const RecordHeade
     int status;
     if (!valid_rate_flags(m->rate_hz, m->flags) || m->pid == 0) status = BACKEND_ERR_INVALID;
     else if (capture_busy(cl)) status = BACKEND_ERR_STATE;
-    else if (!cfg->belongs(m->pid, cfg->uid)) status = BACKEND_ERR_PERMISSION;
+    else if (!cfg->belongs(m->pid, cl->user)) status = BACKEND_ERR_PERMISSION;
     else {
         BackendStatus bs;
         cl->b = cfg->create(&bs);
         if (!cl->b) status = bs ? bs : BACKEND_ERR_SYSTEM;
         else {
-            CaptureConfig cc = { m->rate_hz, m->flags };
+            CaptureConfig cc = { m->rate_hz, m->flags, cl->user };
             status = cl->b->ops->attach(cl->b, &cc, m->pid);
             /* Again now that tracing runs: the pid may have been reused since
              * the first check. Nothing of the capture has been polled yet, so
              * ending it here forwards nothing. */
-            if (status == BACKEND_OK && !cfg->belongs(m->pid, cfg->uid)) status = BACKEND_ERR_PERMISSION;
+            if (status == BACKEND_OK && !cfg->belongs(m->pid, cl->user)) status = BACKEND_ERR_PERMISSION;
             if (status != BACKEND_OK) {
                 say_start_error(cfg, cl, "attach", status);
                 end_capture(cl);
@@ -381,7 +401,7 @@ static bool handle_command(Client *cl, const HelperConfig *cfg, const RecordHead
         const ProtoHello *m = (const ProtoHello *)(const void *)h;
         if (h->type != CMD_HELLO || h->size != sizeof *m) return false;
         if (m->magic != PROTOCOL_MAGIC || m->version != PROTOCOL_VERSION) return false;
-        if (m->uid != 0 || m->reserved != 0) return false;
+        if (m->reserved[0] != 0 || m->reserved[1] != 0) return false;
         cl->hello_done = true;
         return true;
     }
@@ -407,50 +427,52 @@ static bool handle_command(Client *cl, const HelperConfig *cfg, const RecordHead
                : h->type == CMD_RESUME ? cl->b->ops->resume(cl->b)
                : cl->b->ops->stop(cl->b);
         /* Stop ends the capture and, for a target this connection launched, the target too
-         * (T4n: the GUI's Stop button). It stays unreaped in `owned` (its pid cannot be reused);
-         * the next launch or the disconnect reaps it. An attached process is never signalled. */
+         * (the GUI's Stop button; SIGTERM, TerminateProcess on Windows). It stays in `owned`
+         * (unreaped, or its handle open: its pid cannot be reused); the next launch or the
+         * disconnect drops it. An attached process is never ended. */
         if (h->type == CMD_STOP && st == BACKEND_OK && cl->launched && cl->target_pid && cfg->kill_target)
             for (int i = 0; i < cl->nowned; i++)
-                if (cl->owned[i] == cl->target_pid) kill((pid_t)cl->target_pid, SIGTERM);
+                if (cl->owned[i].pid == cl->target_pid) os_proc_terminate(&cl->owned[i]);
         return send_reply(cl, m->seq, st, 0);
     }
     default: return false; /* unknown, hello again, or helper-to-GUI */
     }
 }
 
-static void serve_client(int fd, const HelperConfig *cfg)
+/* Serve one GUI on h (taken over, closed before return); user is the
+ * connection's, from the peer check. The connection's I/O stays on this
+ * thread (Windows cancels overlapped I/O of a thread that exits). */
+static void serve_client(IpcHandle h, const OsUser *user, const HelperConfig *cfg)
 {
     Client cl;
     memset(&cl, 0, sizeof cl);
+    cl.user = user;
     cl.pollbuf = malloc(RECORD_SIZE_MAX);
-    if (!cl.pollbuf || !ipc_conn_init(&cl.conn, fd, cfg->queue_bytes)) {
-        close(fd); /* ipc_conn_init leaves the fd to us when it fails */
+    if (!cl.pollbuf) {
+        ipc_handle_close(h);
+        return;
+    }
+    if (!ipc_conn_init(&cl.conn, h, cfg->queue_bytes)) { /* h is closed too */
         free(cl.pollbuf);
         return;
     }
     ProtoHello hello;
-    memset(&hello, 0, sizeof hello);
+    memset(&hello, 0, sizeof hello); /* reserved words zero */
     hello.h.size = sizeof hello;
     hello.h.type = PROTO_HELLO;
     hello.magic = PROTOCOL_MAGIC;
     hello.version = PROTOCOL_VERSION;
-    hello.uid = cfg->uid;
     ipc_conn_send(&cl.conn, &hello);
 
     bool ok = true;
     while (ok && !(cfg->stop_flag && *cfg->stop_flag)) {
-        struct pollfd p = { cl.conn.fd, POLLIN, 0 };
-        if (ipc_conn_out_used(&cl.conn)) p.events |= POLLOUT;
-        int r = poll(&p, 1, cl.b ? HELPER_TICK_MS : 100);
-        if (r < 0 && errno != EINTR) break;
-        if (r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
-            ipc_conn_fill(&cl.conn);
-            for (;;) {
-                const RecordHeader *h;
-                IpcRecStatus st = ipc_conn_next(&cl.conn, &h);
-                if (st == IPC_REC_AGAIN) break;
-                if (st != IPC_REC_OK || !handle_command(&cl, cfg, h)) { ok = false; break; }
-            }
+        if (!ipc_conn_wait(&cl.conn, cl.b ? HELPER_TICK_MS : 100, ipc_conn_out_used(&cl.conn) != 0, NULL)) break;
+        ipc_conn_fill(&cl.conn); /* never blocks; the wait says nothing about which side woke it */
+        for (;;) {
+            const RecordHeader *rec;
+            IpcRecStatus st = ipc_conn_next(&cl.conn, &rec);
+            if (st == IPC_REC_AGAIN) break;
+            if (st != IPC_REC_OK || !handle_command(&cl, cfg, rec)) { ok = false; break; }
         }
         if (ok) ok = backend_step(&cl);
         if (ok) ok = ipc_conn_flush(&cl.conn);
@@ -460,27 +482,31 @@ static void serve_client(int fd, const HelperConfig *cfg)
 
 int helper_serve(const HelperConfig *cfg)
 {
-    int lock_fd = -1;
-    int lfd = ipc_listen(cfg->socket_path, cfg->uid, &lock_fd);
-    if (lfd < 0) {
-        fprintf(stderr, "profiler-helper: cannot listen on %s: %s\n", cfg->socket_path, strerror(errno));
+    IpcServer *srv = NULL;
+    IpcError e = ipc_server_open(cfg->endpoint, cfg->user, &srv);
+    if (e != IPC_OK) {
+        fprintf(stderr, "profiler-helper: cannot listen on %s: %s\n", cfg->endpoint, ipc_error_string(e));
         return 1;
     }
     for (;;) {
         if (cfg->stop_flag && *cfg->stop_flag) break;
-        struct pollfd p = { lfd, POLLIN, 0 };
-        int r = poll(&p, 1, 100);
+        /* Every handle accepted below is closed before the next accept, so
+         * accept never sees its instance busy; a failed accept that returns
+         * at once (a client that came and went) is not retried in a spin. */
+        uint64_t t0 = os_mono_ms();
+        IpcHandle h = NULL;
+        bool got = ipc_server_accept(srv, 100, &h);
         reap_pending();
-        if (r <= 0) continue;
-        int fd = accept(lfd, NULL, NULL);
-        if (fd < 0) continue;
-        uint32_t peer;
-        if (!ipc_peer_uid(fd, &peer) || peer != cfg->uid) { close(fd); continue; }
-        serve_client(fd, cfg);
+        if (!got) {
+            if (os_mono_ms() - t0 < 5) os_sleep_ms(10);
+            continue;
+        }
+        OsUser peer;
+        if (!ipc_peer_is_user(h, cfg->user, &peer)) { ipc_handle_close(h); continue; }
+        serve_client(h, &peer, cfg);
+        os_user_release(&peer); /* Windows: the GUI's process handle */
         if (cfg->once) break;
     }
-    close(lfd);
-    unlink(cfg->socket_path);
-    close(lock_fd); /* the lock file stays; the lock goes with the fd */
+    ipc_server_close(srv); /* after the accepted handle: serve_client closed it */
     return 0;
 }

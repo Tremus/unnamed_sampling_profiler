@@ -19,6 +19,17 @@ typedef struct {
     void    *rec;
 } Entry;
 
+/* A system with a top rate (Windows: 8192 Hz) clamps a
+ * request above it and reports the rate in effect. PROFILER_FAKE_TOP_RATE=<hz>
+ * gives the fake that behaviour, so the GUI shows it without ETW; unset or 0:
+ * no clamp. Read per launch or set_rate, so a test may change it between. */
+static uint32_t effective_rate(uint32_t hz)
+{
+    const char *e = getenv("PROFILER_FAKE_TOP_RATE");
+    unsigned long top = e ? strtoul(e, NULL, 10) : 0;
+    return top >= RATE_HZ_MIN && hz > top ? (uint32_t)top : hz;
+}
+
 typedef enum { RUN_NEW = 0, RUN_RUNNING, RUN_PAUSED, RUN_STOPPED } RunState;
 
 typedef struct { uint32_t pid, cpu; uint64_t tid; } Runner;
@@ -159,9 +170,11 @@ static void emit_module(Fake *f, uint16_t type, uint64_t t, uint32_t pid, FakeMo
     EventModule *e = rec_new(f, type, sizeof *e + n, t);
     if (!e) return;
     e->base = fm->base; e->size = fm->size; e->pid = pid;
-    e->flags = MODULE_UUID_KNOWN | extra_flags;
+    e->flags = extra_flags;
     e->path_len = (uint32_t)n;
-    memcpy(e->uuid, fm->uuid, 16);
+    memcpy(e->id, fm->id, 16);
+    e->id_kind = MODULE_ID_MACHO_UUID;
+    e->id_len = 16;
     memcpy(e->path, fm->path, n);
 }
 
@@ -377,7 +390,7 @@ static BackendStatus start(Fake *f, const CaptureConfig *cfg, bool attached)
         return BACKEND_ERR_INVALID;
     if (f->run != RUN_NEW) return BACKEND_ERR_STATE;
     reset_build(f);
-    f->rate_hz = cfg->rate_hz;
+    f->rate_hz = effective_rate(cfg->rate_hz);
     f->flags = cfg->flags;
     f->attached = attached;
     build(f);
@@ -396,7 +409,7 @@ static BackendStatus fake_launch(Backend *b, const CaptureConfig *cfg, const Lau
                                  uint32_t *pid)
 {
     Fake *f = (Fake *)b;
-    if (!spec || !spec->path || !spec->path[0] || !spec->argv || !spec->uid || !spec->gid)
+    if (!spec || !spec->path || !spec->path[0] || !spec->argv || !spec->user)
         return BACKEND_ERR_INVALID;
     BackendStatus st = start(f, cfg, false);
     if (st == BACKEND_OK && pid) *pid = FAKE_PID_TARGET;
@@ -451,7 +464,7 @@ static BackendStatus fake_set_rate(Backend *b, uint32_t hz)
     Fake *f = (Fake *)b;
     if (!is_running(f) || f->ended) return BACKEND_ERR_STATE;
     if (hz < RATE_HZ_MIN || hz > RATE_HZ_MAX) return BACKEND_ERR_INVALID;
-    f->rate_hz = hz;
+    f->rate_hz = effective_rate(hz);
     BackendStatus st = ctrl_push(f, f->run == RUN_PAUSED ? CAPTURE_PAUSED : CAPTURE_RUNNING);
     if (st == BACKEND_OK && f->run == RUN_RUNNING) f->next_tick = tick_after(f);
     return st;

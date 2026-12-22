@@ -1,4 +1,4 @@
-/* Application bundle resolver (T4n): the fixture bundle tests/fixtures/Example.app, bundles made in a
+/* Application bundle resolver: the fixture bundle tests/fixtures/Example.app, bundles made in a
  * temporary directory (name differing from CFBundleExecutable, missing parts, links, path caps), and the
  * Info.plist as untrusted input (XML tricks, binary property lists, truncation, size). */
 #include <limits.h>

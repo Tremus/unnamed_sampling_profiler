@@ -1,5 +1,5 @@
 #!/bin/sh
-# Render every view (plan 3.3 and k_views in src/ui/app.c) on synthetic data to build/shots/.
+# Render every view (k_views in src/ui/app.c) on synthetic data to build/shots/.
 # usage: tools/shots.sh        (PROFILER=<path> overrides build/profiler)
 # Each command is limited to 30 s. Refuses to start or finish with a profiler-helper running.
 set -u

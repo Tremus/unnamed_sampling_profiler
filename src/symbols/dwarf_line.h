@@ -8,7 +8,7 @@
 #include "base/arena.h"
 
 /* DWARF .debug_line (versions 2 to 5, 32 and 64-bit formats) to a table sorted
- * by address (plan 3.3 row Source, 3.5). All input is untrusted: every read is
+ * by address (for the Source view). All input is untrusted: every read is
  * bounds-checked, counts are capped by the bytes left, and a malformed unit is
  * skipped, never trusted. The input is little-endian (every target we support).
  *
@@ -61,7 +61,7 @@ typedef struct {
  * the index therefore equals the file number a line program (and dwarfdump)
  * shows. A path is "<dir>/<name>" unless name is absolute or has no directory;
  * a DWARF 2-4 directory 0 (the compilation directory, in .debug_info) is not
- * prefixed: a relative file there stays relative and the caller (T3c) must
+ * prefixed: a relative file there stays relative and the caller must
  * apply DW_AT_comp_dir. DWARF 5 directory 0 is an entry like any other.
  * Path text is capped (about 64 times .debug_line plus .debug_line_str, not
  * counting .debug_str) beyond which entries read as NULL (paths_dropped). DW_LNE_define_file is not followed (its files read as

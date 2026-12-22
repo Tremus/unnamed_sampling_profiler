@@ -4,14 +4,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+#include <process.h> /* _getpid: the --gui-pid of an elevated helper start */
+#endif
 
 #include <cui/cui_icons.h>
 #include <cui/cui_render.h>
 
 #include "base/atomic.h"
 #include "capture/backend.h"
+#include "base/os_proc.h"
+#include "base/os_thread.h"
+#include "base/os_user.h"
 #include "ipc/protocol.h"
+#include "ipc/transport.h"
 #include "session/agg_live.h"
 #include "session/agg_resolver.h"
 #include "session/session.h"
@@ -21,6 +28,7 @@
 #include "ui/filter_bar.h"
 #include "ui/filter_ids.h"
 #include "ui/notices.h"
+#include "ui/rate_label.h"
 #include "ui/view.h"
 #include "ui/view_attach.h"
 #include "ui/view_flame.h"
@@ -73,8 +81,13 @@ struct App {
     uint64_t     frame;
     char         layout[LAYOUT_MAX];  /* the layout to start from */
     bool         only_view;           /* --view: one panel fills the window */
-    /* capture controls (T4c) */
+    /* capture controls */
     uint32_t     rate_hz;             /* the rate the user chose; the session's once capturing */
+    bool         rate_edited;         /* the user changed rate_hz since this session opened */
+    uint32_t     rate_prev;           /* rate_hz before the set-rate in flight, put back if it is refused */
+    uint32_t     rate_wait_seq;       /* seq of the CMD_SET_RATE whose reply is outstanding; 0 none */
+    bool         helper_starting;     /* Windows: "Start helper" was clicked and the feed has not answered yet */
+    uint32_t     helper_attempts;     /* feed_attempts() when it was clicked */
     uint32_t     cmd_seq;             /* last command seq sent */
     uint32_t     watch_seq;           /* the command whose reply we report if it failed; 0 none */
     char         watch_what[64];
@@ -83,8 +96,8 @@ struct App {
     bool         has_failed;
     bool         clear_pending;       /* Clear was pressed: start the protocol at the next frame */
     uint32_t     clear_wait;          /* epoch the clear waits for; 0 when none is running */
-    /* new capture (T4m) */
-    uint32_t     capture_id;          /* sessions started so far: SessionEnv.capture_id, GUI-wide (plan 4.7) */
+    /* new capture */
+    uint32_t     capture_id;          /* sessions started so far: SessionEnv.capture_id, GUI-wide */
     bool         restart_pending;     /* a new capture starts at the next frame */
     void        *restart_cmd;         /* its CMD_LAUNCH or CMD_ATTACH (malloc), or NULL */
     uint32_t     reset_serial;        /* +1 at every new capture and Clear: views drop per-session state when it changes */
@@ -153,18 +166,38 @@ static int find_view(const char *name)
     return -1;
 }
 
-/* One session with its resolvers, results and feed (plan 4.7, 4.9). epoch_base is
+/* SessionEnv.process_name: the program's file name of a process outside the
+ * target, from the OS. 0 when it cannot be read. */
+static uint32_t app_process_name(void *user, uint32_t pid, char *buf, uint32_t cap)
+{
+    (void)user;
+    char path[1024];
+    if (os_proc_image_path(pid, path, sizeof path) != OS_OK) return 0;
+    const char *name = path;
+    for (const char *c = path; *c; c++)
+        if (*c == '/' || *c == '\\') name = c + 1;
+    size_t n = strlen(name);
+    if (n > cap) n = cap;
+    memcpy(buf, name, n);
+    return (uint32_t)n;
+}
+
+/* One session with its resolvers, results and feed. epoch_base is
  * the session's first epoch: it keeps rising across sessions, so a view that
  * resets when the epoch changes also resets for a new session. On false the
  * parts built so far stay in `a` for close_session. */
 static bool open_session(App *a, uint32_t epoch_base)
 {
+    a->rate_edited = false;
+    a->rate_wait_seq = 0;
+    a->helper_starting = false;
     a->session = calloc(1, sizeof *a->session);
     if (!a->session) return false;
     SessionEnv env;
     memset(&env, 0, sizeof env);
     env.symbols = a->symbols;
-    env.capture_id = ++a->capture_id; /* plan 4.7: a GUI-wide counter, never reused */
+    env.capture_id = ++a->capture_id; /* A GUI-wide counter, never reused */
+    if (!a->opt.fake) env.process_name = app_process_name; /* a fake stream's pids are not real ones */
     if (!session_init(a->session, SESSION_RESERVE, &env)) {
         fprintf(stderr, "profiler: cannot reserve session memory\n");
         free(a->session);
@@ -193,7 +226,7 @@ static bool open_session(App *a, uint32_t epoch_base)
     return a->feed != NULL;
 }
 
-/* Shutdown in the order of plan 4.7: workers and results, the ingest thread
+/* Shutdown in this order: workers and results, the ingest thread
  * (which also closes the connection and reaps a helper this feed spawned), the
  * resolvers, the session. The Symbols instance outlives it. Safe on a part-built
  * or already closed set. */
@@ -232,9 +265,15 @@ static bool begin_capture(App *a, const void *cmd)
         }
         return true;
     }
-    char path[512];
+    char path[IPC_ENDPOINT_MAX];
     if (a->opt.socket_path) snprintf(path, sizeof path, "%s", a->opt.socket_path);
-    else snprintf(path, sizeof path, SOCKET_PATH_FORMAT, (unsigned)getuid());
+    else {
+        OsUser me;
+        if (os_user_current(&me) != OS_OK) return false;
+        bool ok = ipc_default_endpoint(&me, path, sizeof path);
+        os_user_release(&me);
+        if (!ok) return false;
+    }
     if (!feed_connect(a->feed, path)) return false;
     if (cmd && !feed_send(a->feed, cmd)) return false;
     return true;
@@ -268,9 +307,9 @@ bool app_send_command(App *a, const void *rec)
 
 static bool send_from_view(void *user, const void *rec) { return app_send_command(user, rec); }
 
-/* The capture has ended and the user starts another (plan 4.9 "New capture").
+/* The capture has ended and the user starts another.
  * UI thread, at the start of a frame: nothing holds a result or the session.
- *   1. Shut the old set down as plan 4.7 says (lives, feed, session).
+ *   1. Shut the old set down as close_session does (lives, feed, session).
  *   2. Symbols: trim with an empty keep list. No session is open, so every
  *      table is dropped; modules seen again are read again.
  *   3. The ids of the old session mean nothing in the new one, so the view
@@ -326,7 +365,7 @@ App *app_create(const AppOptions *opt, cui_app *host)
     if (!a) return NULL;
     a->opt = *opt;
     a->host = host;
-    a->rate_hz = RATE_HZ_DEFAULT;
+    a->rate_hz = opt->rate_hz ? opt->rate_hz : RATE_HZ_DEFAULT;
     a->cmd_seq = 100; /* above the seqs the feed uses itself (its fake launch is 1) */
     view_attach_configure(opt->screenshot, opt->attach_filter);
     view_launch_set_target(opt->target);
@@ -404,6 +443,42 @@ static const char *state_text(App *a, cui_tone *tone, char *buf, size_t cap)
     return "";
 }
 
+#ifdef _WIN32
+/* The helper's file: beside this executable. --helper is for the fake helper only; an
+ * elevated start never takes a path from the command line. */
+static bool helper_file(char *buf, size_t cap)
+{
+    if (os_proc_self_path(buf, cap) != OS_OK) return false;
+    size_t n = strlen(buf);
+    while (n > 0 && buf[n - 1] != '/' && buf[n - 1] != '\\') n--;
+    return snprintf(buf + n, cap - n, "profiler-helper.exe") < (int)(cap - n);
+}
+
+/* The "Start helper" item: one UAC prompt, then the feed looks for the
+ * helper again. Blocks the UI thread while the prompt is open. */
+static void start_helper(App *a)
+{
+    char path[1100];
+    /* Hidden console; --gui-pid: the helper ends when this GUI does, so no invisible
+     * helper is left behind. */
+    char params[48];
+    snprintf(params, sizeof params, "--gui-pid %d", _getpid());
+    OsError e = helper_file(path, sizeof path) ? os_proc_start_elevated(path, params) : OS_ERR_TOO_LONG;
+    if (e == OS_OK) {
+        a->has_failed = false;
+        a->helper_attempts = feed_attempts(a->feed);
+        a->helper_starting = begin_capture(a, NULL);
+        return;
+    }
+    a->failed.severity = NOTICE_ERROR;
+    snprintf(a->failed.text, sizeof a->failed.text, "%s",
+             e == OS_ERR_DENIED ? "The helper was not started: the elevation prompt was declined."
+           : e == OS_ERR_NOT_FOUND ? "The helper was not started: profiler-helper.exe is not next to the profiler."
+           : "The helper could not be started.");
+    a->has_failed = true;
+}
+#endif
+
 static void status_line(App *a, cui_ctx *ui, const SessionSnapshot *snap)
 {
     char msg[256], text[96];
@@ -411,6 +486,13 @@ static void status_line(App *a, cui_ctx *ui, const SessionSnapshot *snap)
     const char *st = state_text(a, &tone, msg, sizeof msg);
     cui_status_bar(ui, "status") {
         cui_status_bar_text(ui, st, .tone = tone);
+#ifdef _WIN32
+        /* clear once the feed has looked: it left no-helper, or failed again (the attempt count moved) */
+        if (feed_state(a->feed) != FEED_NO_HELPER || feed_attempts(a->feed) != a->helper_attempts) a->helper_starting = false;
+        if (feed_state(a->feed) == FEED_NO_HELPER && !a->opt.fake && !a->helper_starting &&
+            cui_status_bar_item(ui, "Start helper", .tooltip = "Run profiler-helper.exe elevated (one administrator prompt), then connect"))
+            start_helper(a);
+#endif
         cui_status_bar_spacer(ui);
         snprintf(text, sizeof text, "%u threads###threads", snap->threads);
         cui_status_bar_text(ui, text);
@@ -421,11 +503,11 @@ static void status_line(App *a, cui_ctx *ui, const SessionSnapshot *snap)
     }
 }
 
-/* ------------------------------------------------- capture controls (T4c) */
+/* ------------------------------------------------- capture controls */
 
-static const uint32_t k_rates[] = { 100, 500, 1000, 2000, 5000, 10000 };
-static const char *const k_rate_names[] = { "100Hz", "500Hz", "1kHz", "2kHz", "5kHz", "10kHz" };
-#define RATE_COUNT (sizeof k_rates / sizeof k_rates[0])
+#define k_rates ui_rates
+#define k_rate_names ui_rate_names
+#define RATE_COUNT UI_RATE_COUNT
 
 /* Send a command and remember it, so a refusal from the helper is shown. */
 static bool send_cmd(App *a, void *rec, const char *what, const char *state_why)
@@ -454,14 +536,14 @@ static void send_simple(App *a, uint16_t type, const char *what, const char *sta
     send_cmd(a, &m, what, state_why);
 }
 
-static void send_rate(App *a, uint32_t hz)
+static bool send_rate(App *a, uint32_t hz)
 {
     CmdSetRate m;
     memset(&m, 0, sizeof m);
     m.h.size = sizeof m;
     m.h.type = CMD_SET_RATE;
     m.rate_hz = hz;
-    send_cmd(a, &m, "change the sample rate", "no capture is running");
+    return send_cmd(a, &m, "change the sample rate", "no capture is running");
 }
 
 static void send_attach(App *a, uint32_t pid)
@@ -509,17 +591,35 @@ static void capture_controls(App *a, cui_ctx *ui)
                            .tooltip = "Discard everything recorded so far; the capture goes on"))
         a->clear_pending = true;
 
-    /* the rate in effect while capturing, else the one the next capture will use */
-    uint32_t hz = fs == FEED_CAPTURING ? atomic_load_acquire_u32(&a->session->rate_hz) : a->rate_hz;
-    int idx = 2;
-    for (size_t i = 0; i < RATE_COUNT; i++)
-        if (k_rates[i] == hz) idx = (int)i;
+    /* the rate in effect while capturing, else the one the next capture will use. When the
+     * system clamps, the control stays at the rate asked and its label says the one applied. */
+    bool shows_session = fs == FEED_CAPTURING || (fs == FEED_STOPPED && !a->rate_edited);
+    uint32_t hz = shows_session ? atomic_load_acquire_u32(&a->session->rate_hz) : a->rate_hz;
+    bool clamped = shows_session && ui_rate_is_clamped(a->rate_hz, hz, a->rate_wait_seq != 0);
+    const char *names[RATE_COUNT];
+    char eff[16], tip[160];
+    for (size_t i = 0; i < RATE_COUNT; i++) names[i] = k_rate_names[i];
+    const char *tooltip = "Samples per second per thread (1 kHz default, up to 10 kHz)";
+    int idx = ui_rate_index(a->rate_hz);
+    if (idx < 0) idx = 2; /* not reachable: rate_hz only takes values from the list */
+    if (clamped) {
+        ui_rate_short_label(hz, eff, sizeof eff);
+        names[idx] = eff;
+        ui_rate_tooltip(a->rate_hz, hz, tip, sizeof tip);
+        tooltip = tip;
+    }
     /* also after a capture ended: Launch and Attach start the next one at this rate (nothing is sent) */
     bool rate_ok = fs == FEED_CONNECTED || live || (fs == FEED_STOPPED && !a->restart_pending);
-    if (cui_toolbar_cycle(ui, "rate", k_rate_names, (int)RATE_COUNT, &idx, .disabled = !rate_ok,
-                          .tooltip = "Samples per second per thread (1 kHz default, up to 10 kHz)")) {
+    if (cui_toolbar_cycle(ui, "rate", names, (int)RATE_COUNT, &idx, .disabled = !rate_ok,
+                          .tooltip = tooltip)) {
+        uint32_t prev = a->rate_hz;
         a->rate_hz = k_rates[idx];
-        if (live) send_rate(a, a->rate_hz);
+        a->rate_edited = true;
+        if (live) {
+            a->rate_prev = prev;
+            if (send_rate(a, a->rate_hz)) a->rate_wait_seq = a->cmd_seq;
+            else a->rate_hz = prev;
+        }
     }
 }
 
@@ -530,6 +630,11 @@ static void notices_row(App *a, cui_ctx *ui, const SessionSnapshot *snap, bool s
     uint32_t k = stale ? 0 : notices_collect(a->session, snap, n, NOTICES_MAX);
     uint32_t seq;
     int32_t status;
+    if (a->rate_wait_seq && feed_last_reply(a->feed, &seq, &status) && seq >= a->rate_wait_seq) {
+        /* the set-rate was answered (or a later reply overwrote it: then assume it was taken) */
+        if (seq == a->rate_wait_seq && status != 0) a->rate_hz = a->rate_prev;
+        a->rate_wait_seq = 0;
+    }
     if (a->watch_seq && feed_last_reply(a->feed, &seq, &status) && seq == a->watch_seq) {
         a->has_failed = notice_command_failed(a->watch_what, a->watch_state, status, &a->failed) != 0;
         a->watch_seq = 0;
@@ -547,7 +652,7 @@ static void notices_row(App *a, cui_ctx *ui, const SessionSnapshot *snap, bool s
     }
 }
 
-/* Clear (plan 4.7 steps 1 to 4), UI thread, before anything reads the session
+/* Clear, UI thread, before anything reads the session
  * this frame. Returns true while the ingest thread has not yet advanced the
  * epoch: the frame draws with stale set and reads nothing. */
 static bool clear_step(App *a)
@@ -611,7 +716,7 @@ static void menu_bar(App *a, cui_ctx *ui)
     }
 }
 
-/* Post a changed query to every live result (plan 4.4, 4.7), and keep the
+/* Post a changed query to every live result, and keep the
  * timeline's window on the capture. */
 static void update_lives(App *a, cui_ctx *ui, const SessionSnapshot *snap)
 {
@@ -625,7 +730,7 @@ static void update_lives(App *a, cui_ctx *ui, const SessionSnapshot *snap)
         a->applied_gen = vs->query_gen;
         a->applied_list_gen = vs->list_gen;
     }
-    /* the Source view's AggSource follows the selection (T4l); an unchanged one is a no-op */
+    /* the Source view's AggSource follows the selection; an unchanged one is a no-op */
     bool sel = vs->has_selected && !(vs->selected.flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED));
     agg_live_set_func(a->live[AGG_LIVE_SOURCE], sel ? &vs->selected : NULL);
     if (snap->time_ns) {
@@ -657,7 +762,7 @@ void app_frame(App *a, cui_ctx *ui)
     if (stale) memset(&snap, 0, sizeof snap);
     else {
         session_snapshot(a->session, &snap);
-        /* thread, process and module ids are indices of one epoch (plan 4.7) */
+        /* thread, process and module ids are indices of one epoch */
         uint32_t epoch = session_epoch(a->session);
         if (epoch != a->filter_epoch) {
             a->filter_epoch = epoch;
@@ -755,7 +860,7 @@ static bool settle_symbols(App *a)
             } else if (mi.state != SYM_STATE_DONE) busy = true;
         }
         if (!busy) return true;
-        usleep(10000);
+        os_sleep_ms(10);
     }
     return false;
 }
@@ -763,10 +868,10 @@ static bool settle_symbols(App *a)
 int app_screenshot(App *a, const char *png_path, int width, int height)
 {
     /* --captures N: the first capture, then N-1 more, each started after the
-     * previous one ended, as Launch does in the window (plan 4.9 "New capture"). */
+     * previous one ended, as Launch does in the window. */
     for (;;) {
         if (a->restart_pending) restart_capture(a); /* the caller asked for another */
-        for (int i = 0; i < 2000 && !feed_done(a->feed); i++) usleep(10000);
+        for (int i = 0; i < 2000 && !feed_done(a->feed); i++) os_sleep_ms(10);
         if (a->capture_id >= a->opt.captures || !feed_done(a->feed) || feed_state(a->feed) != FEED_STOPPED) break;
         a->rate_hz = k_rates[1]; /* 500 Hz: the second capture is visibly not the first */
         if (!app_request_capture(a)) break;
@@ -776,7 +881,9 @@ int app_screenshot(App *a, const char *png_path, int width, int height)
         fprintf(stderr, "profiler: the capture stream did not end\n");
         return 1;
     }
-    if (feed_state(a->feed) != FEED_STOPPED) {
+    /* --socket without --fake: nothing is listening there, and the image is the no-helper state */
+    bool no_helper = !a->opt.fake && feed_state(a->feed) == FEED_NO_HELPER;
+    if (feed_state(a->feed) != FEED_STOPPED && !no_helper) {
         char msg[256];
         feed_message(a->feed, msg, sizeof msg);
         fprintf(stderr, "profiler: the synthetic capture did not complete: %s\n", msg[0] ? msg : "no stream");
@@ -796,7 +903,7 @@ int app_screenshot(App *a, const char *png_path, int width, int height)
     }
     if (a->opt.clear) { /* the clear protocol, as the Clear button runs it */
         a->clear_pending = true;
-        for (int i = 0; i < 1000 && clear_step(a); i++) usleep(5000);
+        for (int i = 0; i < 1000 && clear_step(a); i++) os_sleep_ms(5);
         if (a->clear_wait) {
             fprintf(stderr, "profiler: the session did not clear\n");
             return 1;

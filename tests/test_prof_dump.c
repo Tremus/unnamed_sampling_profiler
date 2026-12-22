@@ -1,15 +1,26 @@
 /* prof-dump against `profiler-helper --fake`: the report must carry the
  * synthetic backend's known numbers (fake_backend.h). */
-#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
+#include "base/os_proc.h"
+#include "base/os_thread.h"
+#include "base/os_time.h"
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
+#include "ipc/transport.h"
+#ifdef _WIN32
+/* WaitNamedPipeW, in wait_endpoint only. After the project headers: winerror.h
+ * defines SEVERITY_ERROR, an enumerator of capture/events.h. */
+#include <windows.h>
+#endif
 
 #ifndef HELPER_PATH
 #define HELPER_PATH "profiler-helper"
@@ -23,22 +34,35 @@
 
 static int failures;
 
-static pid_t start_helper(const char *sock)
+static bool start_helper(OsProc *p, const char *sock)
 {
-    pid_t p = fork();
-    if (p == 0) {
-        execl(HELPER_PATH, HELPER_PATH, "--fake", "--socket", sock, (char *)NULL);
-        _exit(127);
-    }
-    return p;
+    const char *argv[] = { HELPER_PATH, "--fake", "--socket", sock, NULL };
+    return os_proc_spawn(p, HELPER_PATH, argv) == OS_OK;
+}
+
+/* Wait until the helper listens, without connecting (a connect would be its one client). */
+static void wait_endpoint(const char *sock)
+{
+#ifdef _WIN32
+    wchar_t name[IPC_ENDPOINT_MAX];
+    if (!MultiByteToWideChar(CP_UTF8, 0, sock, -1, name, (int)(sizeof name / sizeof name[0]))) return;
+    for (int i = 0; i < 500 && !WaitNamedPipeW(name, 1); i++) os_sleep_ms(10);
+#else
+    for (int i = 0; i < 500 && access(sock, F_OK) != 0; i++) os_sleep_ms(10);
+#endif
 }
 
 /* Runs prof-dump with args, returns its output (malloc'd) and exit status. */
 static char *run_dump(const char *sock, const char *extra, int *status)
 {
     char cmd[1024];
+#ifdef _WIN32 /* cmd /c strips one outer pair of quotes */
+    snprintf(cmd, sizeof cmd, "\"\"%s\" -S %s %s 2>&1\"", PROF_DUMP_PATH, sock, extra);
+    FILE *f = _popen(cmd, "r");
+#else
     snprintf(cmd, sizeof cmd, "%s -S %s %s 2>&1", PROF_DUMP_PATH, sock, extra);
     FILE *f = popen(cmd, "r");
+#endif
     if (!f) return NULL;
     size_t cap = 1 << 16, len = 0;
     char *out = malloc(cap);
@@ -48,8 +72,12 @@ static char *run_dump(const char *sock, const char *extra, int *status)
         if (len + 1 >= cap) { cap *= 2; out = realloc(out, cap); }
     }
     if (out) out[len] = 0;
+#ifdef _WIN32
+    *status = _pclose(f); /* the exit code itself */
+#else
     int st = pclose(f);
     *status = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+#endif
     return out;
 }
 
@@ -75,12 +103,18 @@ static bool thread_row(const char *text, unsigned tid, double col[7], const char
 
 int test_prof_dump(void)
 {
-    char sock[128];
+    char sock[128], nosock[128];
+#ifdef _WIN32
+    snprintf(sock, sizeof sock, "\\\\.\\pipe\\prof_dump_test_%llu", (unsigned long long)os_mono_ns());
+    snprintf(nosock, sizeof nosock, "\\\\.\\pipe\\prof_dump_no_such_%llu", (unsigned long long)os_mono_ns());
+#else
     snprintf(sock, sizeof sock, "/tmp/prof_dump_test_%d.sock", (int)getpid());
+    snprintf(nosock, sizeof nosock, "/tmp/prof_dump_no_such.sock");
     signal(SIGPIPE, SIG_IGN);
-    pid_t h = start_helper(sock);
-    if (h <= 0) { fprintf(stderr, "test_prof_dump: fork failed, skipped\n"); return 0; }
-    for (int i = 0; i < 500 && access(sock, F_OK) != 0; i++) usleep(10000);
+#endif
+    OsProc h;
+    if (!start_helper(&h, sock)) { fprintf(stderr, "test_prof_dump: cannot start the helper, skipped\n"); return 0; }
+    wait_endpoint(sock);
 
     int st = -1;
     char *out = run_dump(sock, "-s 5 -- /bin/target -x", &st);
@@ -139,7 +173,7 @@ int test_prof_dump(void)
     free(out);
 
     /* A helper that is not there, and a refused attach. */
-    out = run_dump("/tmp/prof_dump_no_such.sock", "-- /bin/target", &st);
+    out = run_dump(nosock, "-- /bin/target", &st);
     CHECK(st == 1);
     free(out);
     out = run_dump(sock, "-p 1", &st);
@@ -149,12 +183,13 @@ int test_prof_dump(void)
     CHECK(st == 0 && out && num_after(out, "on-cpu samples: ") > 0 && strstr(out, "[shared cache]") != NULL);
     free(out);
 
-    kill(h, SIGTERM);
-    int ws;
-    waitpid(h, &ws, 0);
+    os_proc_terminate(&h);
+    os_proc_wait(&h, OS_WAIT_FOREVER, NULL);
+#ifndef _WIN32
     unlink(sock);
     char lock[160];
     snprintf(lock, sizeof lock, "%s.lock", sock);
     unlink(lock);
+#endif
     return failures;
 }

@@ -1,11 +1,11 @@
-/* T1h Done-when: decoding a recorded trace (build/trace_1k.kdraw and
- * trace_10k.kdraw from T1c) yields a module event for spike_target whose range
+/* Decoding a recorded trace (build/trace_1k.kdraw and
+ * trace_10k.kdraw) yields a module event for spike_target whose range
  * holds the sampled burn_sin addresses. The range's size comes from the image
- * file, read here as the user the way the GUI does (plan 4.6: the helper never
+ * file, read here as the user the way the GUI does (the helper never
  * opens a trace-supplied path). The burn_sin count must equal the spike's
  * report, which named functions with the task port, so the module base is
  * checked against an independent source. Also: the on-disk dyld is loaded at
- * the exec and unloaded later (plan 5.4.5), the first samples land in it, one
+ * the exec and unloaded later, the first samples land in it, one
  * shared-cache region per process, and the stream stays in time order.
  * Skipped with a message when the recordings or the binary are absent or the
  * binary was rebuilt since (UUID differs). */
@@ -34,7 +34,7 @@ static int failures;
 typedef struct {
     uint16_t type;
     uint64_t time, base;
-    uint32_t pid, flags;
+    uint32_t pid, flags, id_kind;
     uint8_t  uuid[16];
     char     path[1100];
 } Mod;
@@ -73,7 +73,8 @@ static void on_rec(void *user, const RecordHeader *h)
         m->base = e->base;
         m->pid = e->pid;
         m->flags = e->flags;
-        memcpy(m->uuid, e->uuid, 16);
+        m->id_kind = e->id_len == 16 ? e->id_kind : MODULE_ID_NONE;
+        memcpy(m->uuid, e->id, 16);
         if (e->path_len < sizeof m->path) memcpy(m->path, e->path, e->path_len);
     } else if (h->type == EVENT_PROCESS_EXEC) {
         if (((const EventProcessExec *)(const void *)h)->pid == g->target) g->exec_ns = t;
@@ -147,7 +148,7 @@ static void test_trace(const char *name)
     KdrawInfo info;
     KdrawStatus st = g->smp ? kdraw_replay(raw, on_rec, g, &info) : KDRAW_MEMORY;
     if (st == KDRAW_ABSENT) {
-        printf("test_module_events: %s absent, skipped (record it with T1c's spike)\n", raw);
+        printf("test_module_events: %s absent, skipped (record it with tools/spike/kperf_spike)\n", raw);
         goto out;
     }
     CHECK(st == KDRAW_OK);
@@ -185,8 +186,8 @@ static void test_trace(const char *name)
         printf("test_module_events: %s: exec to the first module event %.1f ms (hold limit %.0f ms), on-disk dyld not expected\n",
                name, (double)(disk_dyld->time - g->exec_ns) / 1e6, (double)DECODE_HOLD_NS / 1e6);
         CHECK(i_dyld < i_main && i_main < i_region);
-        CHECK(disk_dyld->time <= main_mod->time && (main_mod->flags & MODULE_UUID_KNOWN));
-        CHECK(region->base != 0 && (region->flags & MODULE_UUID_KNOWN));
+        CHECK(disk_dyld->time <= main_mod->time && main_mod->id_kind == MODULE_ID_MACHO_UUID);
+        CHECK(region->base != 0 && region->id_kind == MODULE_ID_MACHO_UUID);
     } else {
         CHECK(disk_dyld && disk_unload && main_mod && region);
         if (!disk_dyld || !disk_unload || !main_mod || !region) goto out;
@@ -194,14 +195,14 @@ static void test_trace(const char *name)
          * not in the cache, libSystem is the first cache image of the batch) */
         CHECK(i_dyld < i_unload && i_unload < i_main && i_main < i_region);
         CHECK(disk_dyld->time < disk_unload->time && disk_unload->time < main_mod->time);
-        CHECK((main_mod->flags & MODULE_UUID_KNOWN) && (disk_dyld->flags & MODULE_UUID_KNOWN));
-        CHECK(region->base != 0 && (region->flags & MODULE_UUID_KNOWN));
+        CHECK(main_mod->id_kind == MODULE_ID_MACHO_UUID && disk_dyld->id_kind == MODULE_ID_MACHO_UUID);
+        CHECK(region->base != 0 && region->id_kind == MODULE_ID_MACHO_UUID);
     }
 
     Arena a;
     CHECK(arena_init(&a, (size_t)64 << 20));
 
-    /* the first samples ran in the on-disk dyld before its UNMAP (5.4.5) */
+    /* the first samples ran in the on-disk dyld before its UNMAP */
     MachO dm;
     uint64_t dyld_span = 0;
     if (!slow_exec) dyld_span = image_span("/usr/lib/dyld", disk_dyld->uuid, &dm, &a);

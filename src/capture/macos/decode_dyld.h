@@ -8,13 +8,13 @@
 #include "capture/events.h"
 #include "capture/macos/kd_types.h"
 
-/* dyld's image events to EVENT_MODULE_LOADED / _UNLOADED (T1h, plan 4.6
- * "Module load order", 5.2 "Modules"). Part of the decoder: no syscalls.
+/* dyld's image events to EVENT_MODULE_LOADED / _UNLOADED in dyld's load
+ * order (docs/research/kdebug-interrupts-dyld.md). Part of the decoder: no syscalls.
  * decode.c owns the record order; this file owns what the module records
- * say. Layouts from docs/research/kdebug-interrupts-dyld.md (R2), which reads
+ * say. Layouts from docs/research/kdebug-interrupts-dyld.md, which reads
  * them from dyld/dyld/Tracing.cpp (kdebug_trace_dyld_region,
  * kdebug_trace_dyld_cache) and bsd/kern/kdebug.c
- * (kernel_debug_string_internal); seen as described in the T1c recordings.
+ * (kernel_debug_string_internal); seen as described in the recorded traces.
  *
  * One image is, all on one thread:
  *   TRACE_STRING_GLOBAL START (+END if <= 16 bytes): arg1 the dyld debugid,
@@ -62,7 +62,7 @@ typedef struct {
 } DyldOut;
 
 typedef struct {
-    /* The helper's own shared cache (plan 5.2 "Modules"): its length is used
+    /* The helper's own shared cache: its length is used
      * for a process whose SHARED_CACHE record has the same UUID. size 0 =
      * unknown, then a MAP is taken as a cache image when it has no fsid and
      * no inode and lies at or above the cache base. */
@@ -90,9 +90,9 @@ DyldState *dyld_create(Arena *arena, const DyldConfig *cfg);
 void dyld_event(DyldState *s, const KdBuf *ev, uint32_t pid, bool traced, uint64_t time_ns, const DyldOut *out);
 
 /* A traced process exec'd at time_ns: its modules end (the GUI ends them at
- * the exec event, plan 4.6), and the stream is held here until its first
+ * the exec event), and the stream is held here until its first
  * UNMAP_A or MAP_A pair, so that the on-disk dyld's load can be sent at the
- * exec time (plan 5.4.5). Call it after the exec's own lifecycle records. */
+ * exec time. Call it after the exec's own lifecycle records. */
 void dyld_exec(DyldState *s, uint32_t pid, uint64_t time_ns, const DyldOut *out);
 
 /* A traced process forked: the child's inherited images (every module the

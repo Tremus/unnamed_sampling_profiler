@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The dSYM search paths the user chose (plan 3.5, 4.8, 4.9). No CUI types, so
+/* The dSYM search paths the user chose. No CUI types, so
  * tests can use it. A path is untrusted text (typed, or read from a file the
  * user may have edited): it is validated before it reaches the symbols layer
  * or the file, and never passed to a shell. */

@@ -5,9 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* dyld shared cache reader (plan 5.4 item 6, docs/research/shared-cache.md).
+/* dyld shared cache reader (docs/research/shared-cache.md).
  * Our own parser, read-only, no root, no task port, no dyld calls. It sits
- * behind symbols.h: the resolver (T3f) owns one SharedCache per cache UUID,
+ * behind symbols.h: the resolver owns one SharedCache per cache UUID,
  * registers each image it finds as a SymModule of its own and answers
  * lookups and resolve_import from the functions below.
  *
@@ -123,7 +123,7 @@ bool shared_cache_image_info(SharedCache *c, uint32_t index, SharedCacheImageInf
 /* Every function of an image, by ascending start, with the start, size and
  * name shared_cache_lookup gives for it (name NULL: UNNAMED). Starts outside
  * the code ranges are left out. fn returns false to stop. False only when the
- * image is unreadable. For the resolver (T3f), which copies the table. */
+ * image is unreadable. For the resolver, which copies the table. */
 typedef bool (*SharedCacheFuncFn)(void *user, uint64_t start, uint64_t size, const char *name,
                                   uint32_t name_len);
 bool shared_cache_image_functions(SharedCache *c, uint32_t index, SharedCacheFuncFn fn, void *user);
@@ -136,7 +136,7 @@ bool shared_cache_image_lib(SharedCache *c, uint32_t index, uint32_t i, const ch
 /* The image's __TEXT as mapped (its header at *text, *size readable bytes)
  * and its function starts, offsets from the header, ascending (the same list
  * shared_cache_image_functions walks, before the code-range filter). For the
- * leaf unwind table (unwind.h, T3e). Pointers valid until close. */
+ * leaf unwind table (unwind.h). Pointers valid until close. */
 bool shared_cache_image_text(SharedCache *c, uint32_t index, const uint8_t **text, uint64_t *size,
                              const uint64_t **starts, uint32_t *nstarts);
 

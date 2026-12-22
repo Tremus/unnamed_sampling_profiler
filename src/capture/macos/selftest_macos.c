@@ -1,4 +1,4 @@
-/* profiler-helper --selftest on macOS (T5c, plan 5.3): the native env of
+/* profiler-helper --selftest on macOS: the native env of
  * selftest.h, and the workload it launches.
  *
  * The workload is built in: the helper launches its own executable as the
@@ -9,7 +9,7 @@
  * file (same LC_UUID), so an address in the target maps by its offset from the
  * module's load address. Leaf functions in the shared cache (__psynch_cvwait,
  * __semwait_signal) are named with dladdr in the helper itself: the cache is
- * mapped at the same address in every process of a boot (plan 5.4.4).
+ * mapped at the same address in every process of a boot.
  *
  * The process that refuses debuggers is `profiler-selftest-hardened`, a copy
  * of the helper beside it signed ad hoc with the hardened runtime and no
@@ -219,7 +219,7 @@ int backend_native_selftest_workload(int argc, char **argv)
 /* ------------------------------------------------------------------ env */
 
 typedef struct {
-    uint32_t uid, gid;
+    OsUser   user;   /* the served user: the workload runs as it */
     char     self[PATH_MAX];
     char     hardened[PATH_MAX];
     bool     have_hardened;
@@ -252,7 +252,7 @@ static Backend *mac_create(void *ctx, StRun run, BackendStatus *status)
 {
     (void)ctx;
     Backend *b = backend_create_native(status);
-    if (b && run == ST_RUN_LOST) mac_backend_set_buffer_events(b, 4096); /* the kernel's minimum (R1) */
+    if (b && run == ST_RUN_LOST) mac_backend_set_buffer_events(b, 4096); /* the kernel's minimum */
     return b;
 }
 
@@ -284,8 +284,7 @@ static bool mac_workload(void *ctx, StRun run, LaunchSpec *spec, const char **wh
     spec->argv = m->argv;
     spec->envp = g_envp;
     spec->cwd = "/";
-    spec->uid = m->uid;
-    spec->gid = m->gid;
+    spec->user = &m->user;
     return true;
 }
 
@@ -303,7 +302,7 @@ static void mac_trigger(void *ctx, uint32_t pid)
 
 /* Every launched target is our child (the backend's held fork) and the
  * backend never reaps it. Its context switches as the kernel counted them
- * (T5e): on 27.0.1 every one reads as involuntary (the flood workload alone,
+ * on 27.0.1 every one reads as involuntary (the flood workload alone,
  * unprivileged, 3.5 s: 0 voluntary, 2,171,879 involuntary; the run workload,
  * 2 s: 0 and 4,917), so both are added. */
 static uint64_t csw_of(const struct rusage *ru)
@@ -338,7 +337,9 @@ static bool own_shape(SelftestEnv *env)
     for (uint32_t i = 0; i < h->ncmds; i++) {
         const struct load_command *lc = (const struct load_command *)(const void *)p;
         if (lc->cmd == LC_UUID) {
-            memcpy(env->uuid, ((const struct uuid_command *)(const void *)p)->uuid, 16);
+            memcpy(env->id, ((const struct uuid_command *)(const void *)p)->uuid, 16);
+            env->id_kind = MODULE_ID_MACHO_UUID;
+            env->id_len = 16;
             uuid = true;
         }
         p += lc->cmdsize;
@@ -357,14 +358,13 @@ static bool own_shape(SelftestEnv *env)
 static volatile sig_atomic_t g_interrupted;
 static void on_int(int sig) { (void)sig; g_interrupted = 1; }
 
-int backend_native_selftest(uint32_t uid, uint32_t gid)
+int backend_native_selftest(const OsUser *user)
 {
     static MacEnv m;
     static SelftestEnv env;
     memset(&m, 0, sizeof m);
     memset(&env, 0, sizeof env);
-    m.uid = uid;
-    m.gid = gid;
+    m.user = *user; /* a POSIX OsUser holds no handle: a copy is fine */
     char ver[64], build[64], machine[64], kern[64];
     sysctl_str("kern.osproductversion", ver, sizeof ver);
     sysctl_str("kern.osversion", build, sizeof build);
@@ -401,7 +401,7 @@ int backend_native_selftest(uint32_t uid, uint32_t gid)
         return 1;
     }
     printf("  %-7s workload UUID ", "ok");
-    for (int i = 0; i < 16; i++) printf("%02X%s", env.uuid[i], i == 3 || i == 5 || i == 7 || i == 9 ? "-" : "");
+    for (int i = 0; i < 16; i++) printf("%02X%s", env.id[i], i == 3 || i == 5 || i == 7 || i == 9 ? "-" : "");
     printf(", functions at +0x%llx +0x%llx +0x%llx +0x%llx\n", (unsigned long long)env.funcs[0].offset,
            (unsigned long long)env.funcs[1].offset, (unsigned long long)env.funcs[2].offset,
            (unsigned long long)env.funcs[3].offset);
@@ -420,7 +420,7 @@ int backend_native_selftest(uint32_t uid, uint32_t gid)
     printf("\n");
 
     env.leaf = mac_leaf;
-    env.sleep_min_ns = 3500000; /* usleep(4000): the spike and G1 saw about 5 ms per wait */
+    env.sleep_min_ns = 3500000; /* usleep(4000): the spike saw about 5 ms per wait */
     env.sleep_max_ns = 10000000;
     env.attach_refused = true;
     env.loss_every_run = false;

@@ -1,4 +1,4 @@
-/* prof-dump: a command-line client of the capture helper (plan 5.1, T1i).
+/* prof-dump: a command-line client of the capture helper.
  *
  * Connects to the helper's socket, starts a launch or an attach, reads the
  * event stream for N seconds (or until the helper ends the capture), and
@@ -10,8 +10,6 @@
  *   prof-dump [-S socket] [-s seconds] [-r hz] [-W] [-C] -p pid
  *
  * Exit status: 0 the capture ended and was reported, 1 a failure, 2 usage. */
-#define _GNU_SOURCE 1
-#define _DARWIN_C_SOURCE 1 /* stpcpy, getopt, clock_gettime under -std=c99 */
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -19,11 +17,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
-#include <limits.h>
 
 #include "prof_report.h"
+#include "base/os_file.h"
+#include "base/os_path.h"
+#include "base/os_proc.h"
+#include "base/os_time.h"
+#include "base/os_user.h"
 #include "capture/backend.h"
 #include "capture/events.h"
 #include "ipc/protocol.h"
@@ -31,44 +31,93 @@
 
 /* ------------------------------------------------------------------ main */
 
-static uint64_t now_ms(void)
+#ifdef _WIN32
+#define PATH_LIST_SEP ';'
+#else
+#define PATH_LIST_SEP ':'
+#endif
+#define PATH_BUF 4096u
+
+#ifndef _WIN32
+extern char **environ;
+#endif
+
+static uint64_t now_ms(void) { return os_mono_ms(); }
+
+static char *copy_str(char *dst, const char *src)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    size_t n = strlen(src);
+    memcpy(dst, src, n + 1);
+    return dst + n;
+}
+
+/* The default endpoint of the current user, for the usage text and the connect. */
+static bool default_endpoint(char *buf, size_t cap)
+{
+    OsUser me;
+    if (os_user_current(&me) != OS_OK) return false;
+    bool ok = ipc_default_endpoint(&me, buf, cap);
+    os_user_release(&me);
+    return ok;
 }
 
 static void usage(void)
 {
+    char def[IPC_ENDPOINT_MAX];
+    if (!default_endpoint(def, sizeof def)) snprintf(def, sizeof def, "(unknown)");
     fprintf(stderr,
             "usage: prof-dump [-S socket] [-s seconds] [-r hz] [-W] [-C] -- <program> [args...]\n"
             "       prof-dump [-S socket] [-s seconds] [-r hz] [-W] [-C] -p <pid>\n"
-            "  -S socket   the helper's socket (default %s with your uid)\n"
+            "  -S socket   the helper's socket or pipe (default %s)\n"
             "  -s seconds  capture length, default 5\n"
             "  -r hz       sample rate, default %u\n"
             "  -W          no wait stacks      -C  do not follow child processes\n",
-            SOCKET_PATH_FORMAT, RATE_HZ_DEFAULT);
+            def, RATE_HZ_DEFAULT);
     exit(2);
 }
 
+/* dir/name if that is an executable (Windows: also with ".exe"); out is then the path. */
+static bool exe_candidate(char *out, size_t cap, const char *dir, const char *name)
+{
+    if (!os_path_join(out, cap, dir, name)) return false;
+    if (os_file_is_executable(out)) return true;
+#ifdef _WIN32
+    size_t n = strlen(out);
+    if (n + 5 <= cap) {
+        memcpy(out + n, ".exe", 5);
+        if (os_file_is_executable(out)) return true;
+    }
+#endif
+    return false;
+}
+
+/* name as an absolute path of an executable: as given (against cwd) if it has a
+ * directory part, else searched along PATH. */
 static bool resolve_exe(const char *name, const char *cwd, char *out, size_t cap)
 {
-    if (strchr(name, '/')) {
-        int n = name[0] == '/' ? snprintf(out, cap, "%s", name) : snprintf(out, cap, "%s/%s", cwd, name);
-        return n > 0 && (size_t)n < cap;
+    bool has_dir = false;
+    for (const char *c = name; *c; c++)
+        if (os_path_is_sep(*c)) has_dir = true;
+    if (has_dir) {
+        if (os_path_is_absolute(name)) return snprintf(out, cap, "%s", name) < (int)cap;
+        return os_path_join(out, cap, cwd, name);
     }
-    const char *path = getenv("PATH");
-    if (!path) path = "/usr/bin:/bin";
+    char path[PATH_BUF];
+    if (os_getenv("PATH", path, sizeof path) != OS_OK) snprintf(path, sizeof path, "%s", PATH_LIST_SEP == ';' ? "" : "/usr/bin:/bin");
+    const char *p = path;
     for (;;) {
-        const char *e = strchr(path, ':');
-        size_t dl = e ? (size_t)(e - path) : strlen(path);
-        int n;
-        if (dl == 0) n = snprintf(out, cap, "%s/%s", cwd, name);
-        else if (path[0] == '/') n = snprintf(out, cap, "%.*s/%s", (int)dl, path, name);
-        else n = snprintf(out, cap, "%s/%.*s/%s", cwd, (int)dl, path, name);
-        if (n > 0 && (size_t)n < cap && access(out, X_OK) == 0) return true;
+        const char *e = strchr(p, PATH_LIST_SEP);
+        size_t dl = e ? (size_t)(e - p) : strlen(p);
+        char dir[PATH_BUF], full[PATH_BUF];
+        if (dl >= sizeof dir) dl = sizeof dir - 1;
+        memcpy(dir, p, dl);
+        dir[dl] = 0;
+        const char *use = dir;
+        if (dl == 0) use = cwd;
+        else if (!os_path_is_absolute(dir) && os_path_join(full, sizeof full, cwd, dir)) use = full;
+        if (exe_candidate(out, cap, use, name)) return true;
         if (!e) break;
-        path = e + 1;
+        p = e + 1;
     }
     return false;
 }
@@ -94,36 +143,56 @@ int main(int argc, char **argv)
 {
     double seconds = 5;
     uint32_t hz = RATE_HZ_DEFAULT, flags = CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN, attach_pid = 0;
-    char sockbuf[PATH_MAX];
+    char sockbuf[IPC_ENDPOINT_MAX];
     const char *sock = NULL;
-    int opt;
-    while ((opt = getopt(argc, argv, "S:s:r:p:WC")) != -1) {
-        switch (opt) {
-        case 'S': sock = optarg; break;
-        case 's': {
-            char *end;
-            seconds = strtod(optarg, &end);
-            if (end == optarg || *end || !isfinite(seconds) || seconds > 86400) usage();
+    int optind = 1; /* options end at "--" (then the program) or at -p's pid */
+    bool launching = false;
+    while (optind < argc && argv[optind][0] == '-') {
+        const char *a = argv[optind++];
+        if (strcmp(a, "--") == 0) {
+            launching = optind < argc;
             break;
         }
-        case 'r': hz = (uint32_t)strtoul(optarg, NULL, 10); break;
-        case 'p': attach_pid = (uint32_t)strtoul(optarg, NULL, 10); break;
-        case 'W': flags &= ~CAPTURE_WAIT_STACKS; break;
-        case 'C': flags &= ~CAPTURE_FOLLOW_CHILDREN; break;
-        default: usage();
+        for (const char *o = a + 1; *o; o++) { /* grouped flags: -WC; a value takes the rest or the next argument */
+            const char *val = NULL;
+            if (*o == 'W') { flags &= ~CAPTURE_WAIT_STACKS; continue; }
+            if (*o == 'C') { flags &= ~CAPTURE_FOLLOW_CHILDREN; continue; }
+            if (!strchr("Ssrp", *o)) {
+                fprintf(stderr, "prof-dump: unknown option -%c\n", *o);
+                usage();
+            }
+            val = o[1] ? o + 1 : (optind < argc ? argv[optind++] : NULL);
+            if (!val) {
+                fprintf(stderr, "prof-dump: option -%c needs a value\n", *o);
+                usage();
+            }
+            switch (*o) {
+            case 'S': sock = val; break;
+            case 's': {
+                char *end;
+                seconds = strtod(val, &end);
+                if (end == val || *end || !isfinite(seconds) || seconds > 86400) usage();
+                break;
+            }
+            case 'r': hz = (uint32_t)strtoul(val, NULL, 10); break;
+            default: attach_pid = (uint32_t)strtoul(val, NULL, 10); break;
+            }
+            break; /* the value used the rest of this argument */
         }
     }
-    bool launching = optind > 1 && optind < argc && strcmp(argv[optind - 1], "--") == 0;
     if (launching == (attach_pid != 0) || seconds <= 0) usage();
+    uint32_t cflags = 0;
     if (!sock) {
-        snprintf(sockbuf, sizeof sockbuf, SOCKET_PATH_FORMAT, (unsigned)getuid());
+        if (!default_endpoint(sockbuf, sizeof sockbuf)) { fprintf(stderr, "prof-dump: cannot name the default endpoint\n"); return 1; }
         sock = sockbuf;
+        cflags = IPC_CONNECT_PRIVILEGED_SERVER; /* the default endpoint only (transport.h) */
     }
 
-    int fd = ipc_connect(sock);
-    if (fd < 0) { fprintf(stderr, "prof-dump: cannot connect to %s: %s\n", sock, strerror(errno)); return 1; }
+    IpcHandle ch = NULL;
+    IpcError ce = ipc_connect(sock, cflags, &ch);
+    if (ce != IPC_OK) { fprintf(stderr, "prof-dump: cannot connect to %s: %s\n", sock, ipc_error_string(ce)); return 1; }
     IpcConn c;
-    if (!ipc_conn_init(&c, fd, 1u << 20)) { close(fd); return 1; }
+    if (!ipc_conn_init(&c, ch, 1u << 20)) return 1;
 
     const RecordHeader *h;
     if (ipc_conn_recv(&c, 5000, &h) != IPC_REC_OK || h->type != PROTO_HELLO || h->size < sizeof(ProtoHello)) {
@@ -148,19 +217,19 @@ int main(int argc, char **argv)
     size_t len = 0;
     if (launching) {
         int nargs = argc - optind;
-        char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof cwd)) { perror("prof-dump: getcwd"); return 1; }
+        char cwd[PATH_BUF];
+        if (os_cwd(cwd, sizeof cwd) != OS_OK) { fprintf(stderr, "prof-dump: cannot read the working directory\n"); return 1; }
         /* The helper wants an absolute path (protocol.h): resolve here, as
          * the user, against our own PATH. */
-        char exe[PATH_MAX];
+        char exe[PATH_BUF];
         if (!resolve_exe(argv[optind], cwd, exe, sizeof exe)) {
             fprintf(stderr, "prof-dump: cannot find %s\n", argv[optind]);
             return 1;
         }
-        extern char **environ;
+        char **envp = environ;
         size_t envc = 0, slen = strlen(exe) + 1 + strlen(cwd) + 1;
         for (int i = 0; i < nargs; i++) slen += strlen(argv[optind + i]) + 1;
-        for (char **e = environ; *e; e++) { slen += strlen(*e) + 1; envc++; }
+        for (char **e = envp; *e; e++) { slen += strlen(*e) + 1; envc++; }
         if (nargs > (int)LAUNCH_ARGS_MAX || envc > LAUNCH_ENV_MAX || sizeof(CmdLaunch) + slen > RECORD_SIZE_MAX) {
             fprintf(stderr, "prof-dump: command line or environment too large\n");
             return 1;
@@ -178,10 +247,10 @@ int main(int argc, char **argv)
         m->envc = (uint32_t)envc;
         m->strings_len = (uint32_t)slen;
         char *p = m->strings;
-        p = stpcpy(p, exe) + 1;
-        p = stpcpy(p, cwd) + 1;
-        for (int i = 0; i < nargs; i++) p = stpcpy(p, argv[optind + i]) + 1;
-        for (char **e = environ; *e; e++) p = stpcpy(p, *e) + 1;
+        p = copy_str(p, exe) + 1;
+        p = copy_str(p, cwd) + 1;
+        for (int i = 0; i < nargs; i++) p = copy_str(p, argv[optind + i]) + 1;
+        for (char **e = envp; *e; e++) p = copy_str(p, *e) + 1;
     } else {
         len = sizeof(CmdAttach);
         buf = calloc(1, len);

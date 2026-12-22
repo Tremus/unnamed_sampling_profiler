@@ -1,5 +1,5 @@
 /*
- * r2_kdebug_probe.c - throwaway (R2): which dyld and interrupt events does kdebug deliver?
+ * r2_kdebug_probe.c - throwaway: which dyld and interrupt events does kdebug deliver?
  * Build: cc -O1 -Wall -o /tmp/r2p/kdprobe tools/spike/r2_kdebug_probe.c
  * Run (root): sudo /tmp/r2p/kdprobe /usr/bin/true
  * Prints every DBG_DYLD/DBG_DYLD_UUID event (decoded), reassembled path strings, and the number of

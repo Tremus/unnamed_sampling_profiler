@@ -1,4 +1,4 @@
-/* Caller/callee view (plan 3.3, 4.7, 4.9): the selected function in the
+/* Caller/callee view: the selected function in the
  * middle, the functions that call it above and the functions it calls below,
  * from the aggregate's caller-to-callee edges (all contexts merged). Clicking
  * a neighbour selects it, so the view walks the call graph. It keeps only the

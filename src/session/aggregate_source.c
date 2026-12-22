@@ -1,4 +1,4 @@
-/* AggSource (plan 4.7, 4.9 "Source view", T4l): per-address hits of one
+/* AggSource: per-address hits of one
  * function, for the Source view's per-line counts.
  *
  * A sample counts when the query keeps it (range, mode, thread and process

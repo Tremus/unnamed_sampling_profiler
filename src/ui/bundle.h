@@ -4,9 +4,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* Application bundles (plan 4.9 "Launch panel"). A bundle is a directory named
+/* Application bundles. A bundle is a directory named
  * *.app whose Contents/Info.plist names its executable (CFBundleExecutable) in
- * Contents/MacOS. No CUI types, so tests can use it. */
+ * Contents/MacOS. No CUI types, so tests can use it. Bundles exist on macOS only:
+ * elsewhere bundle_is_app and bundle_name_is_app are false, and bundle_resolve
+ * gives the path back unchanged (exe = path, dir = its directory part). */
 
 /* True when path (trailing slashes ignored) ends in ".app" and is a directory
  * (symbolic links followed). Reads nothing else. */

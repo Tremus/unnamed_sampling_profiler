@@ -1,4 +1,4 @@
-/* The leaf-caller splice (plan 5.4.1, T3e): see agg_splice in session.h. */
+/* The leaf-caller splice: see agg_splice in session.h. */
 #include <string.h>
 
 #include "session/session.h"

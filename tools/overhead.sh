@@ -1,5 +1,5 @@
 #!/bin/sh
-# T5b: overhead of the profiler on a real-time callback (plan 5.5). PERSON RUN, needs sudo for the helper.
+# Overhead of the profiler on a real-time callback. Needs sudo for the helper.
 #
 # What to run, from the repo root, after `cmake --build build`:
 #

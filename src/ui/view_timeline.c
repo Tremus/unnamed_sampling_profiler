@@ -1,4 +1,4 @@
-/* Timeline view (plan 3.3, 4.7, 4.9): the CPU usage graph above, one lane per
+/* Timeline view: the CPU usage graph above, one lane per
  * thread grouped by process below, drag to select a range. Everything is
  * drawn from the AggTimeline; the only state kept here is the trace view's own
  * zoom, scroll and folded lanes, which belong to the widget. */

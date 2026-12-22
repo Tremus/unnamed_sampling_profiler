@@ -1,4 +1,4 @@
-/* Symbol settings (plan 3.5, 4.8, 4.9): the dSYM search paths, persisted in
+/* Symbol settings: the dSYM search paths, persisted in
  * the user's config directory, and a table of where each module of the session
  * got its symbols. Adding or removing a path calls the symbols instance, whose
  * worker re-resolves; nothing here reads a file on the UI thread apart from
@@ -14,6 +14,16 @@
 #include "ui/sym_paths.h"
 #include "ui/view.h"
 #include "ui/view_symbols.h"
+
+#ifdef _WIN32
+#define SYM_PLACEHOLDER  "C:\\path\\to\\symbols"
+#define SYM_DIALOG_TITLE "Add a symbol search folder"
+#define SYM_LAST_COLUMN  "Debug symbols, reason or path"
+#else
+#define SYM_PLACEHOLDER  "/path/to/dSYMs"
+#define SYM_DIALOG_TITLE "Add a dSYM search folder"
+#define SYM_LAST_COLUMN  "dSYM, reason or path"
+#endif
 
 #define IDX_MAX       50000u  /* most modules listed */
 #define IDX_PER_FRAME 2048u   /* session module instances examined per frame */
@@ -185,17 +195,22 @@ void view_symbols_draw(ViewCtx *vc)
     if (!g.symbols) g.symbols = vc->symbols;
 
     cui_column(ui, .pad = 12, .gap = 8, .width = CUI_FILL, .height = CUI_FILL) {
+#ifdef _WIN32
+        cui_heading(ui, "Debug symbol search paths", 4);
+        cui_muted(ui, "A folder searched for .pdb files. Next to each binary is always searched.");
+#else
         cui_heading(ui, "dSYM search paths", 4);
         cui_muted(ui, "A folder searched for .dSYM bundles, or a .dSYM bundle. Next to each binary is always searched.");
+#endif
         char picked[SYM_PATH_LEN] = "";
         bool add = false;
         cui_row(ui, .gap = 6, .align = CUI_ALIGN_END, .width = CUI_FILL) {
-            cui_input(ui, "path", g.input, sizeof g.input, .label = "Folder", .placeholder = "/path/to/dSYMs",
+            cui_input(ui, "path", g.input, sizeof g.input, .label = "Folder", .placeholder = SYM_PLACEHOLDER,
                       .width = CUI_FILL, .clearable = true);
             if (cui_button(ui, "Add", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLUS, .disabled = !g.input[0])) add = true;
             if (cui_button(ui, "Browse", .icon = CUI_ICON_FOLDER_OPEN, .tooltip = "Choose a folder",
                            .disabled = vc->screenshot)) {
-                cui_file_dialog_opts o = { .kind = CUI_FILE_FOLDER, .title = "Add a dSYM search folder" };
+                cui_file_dialog_opts o = { .kind = CUI_FILE_FOLDER, .title = SYM_DIALOG_TITLE };
                 if (!cui_app_file_dialog(NULL, &o, picked, sizeof picked)) picked[0] = 0;
             }
         }
@@ -229,7 +244,7 @@ void view_symbols_draw(ViewCtx *vc)
             static const cui_grid_column cols[] = {
                 { "Module", 260, CUI_TEXT_LEFT, false, false, 0, false },
                 { "Symbols from", 130, CUI_TEXT_LEFT, false, false, 0, false },
-                { "dSYM, reason or path", 520, CUI_TEXT_LEFT, false, false, 1, false },
+                { SYM_LAST_COLUMN, 520, CUI_TEXT_LEFT, false, false, 1, false },
             };
             int first, last;
             if (cui_data_grid_begin(ui, "modules", cols, 3, (int)g.n, &first, &last, .row_height = ROW_H, .striped = true)) {

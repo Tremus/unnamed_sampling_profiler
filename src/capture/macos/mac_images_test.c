@@ -1,4 +1,4 @@
-/* Tests of mac_images.c (T1h) on the test process itself, which needs no
+/* Tests of mac_images.c on the test process itself, which needs no
  * root: its own task port, its own dyld image list and shared cache. macOS
  * only. */
 #include <dlfcn.h>
@@ -22,7 +22,7 @@ static int failures;
 
 typedef struct {
     uint64_t base, size, time;
-    uint32_t pid, flags;
+    uint32_t pid, flags, id_kind;
     uint8_t  uuid[16];
     char     path[256];
 } Img;
@@ -44,7 +44,8 @@ static void on_img(void *arg, const RecordHeader *h)
     m->time = e->time_ns;
     m->pid = e->pid;
     m->flags = e->flags;
-    memcpy(m->uuid, e->uuid, 16);
+    m->id_kind = e->id_len == 16 ? e->id_kind : MODULE_ID_NONE;
+    memcpy(m->uuid, e->id, 16);
     if (e->path_len < sizeof m->path) memcpy(m->path, e->path, e->path_len);
 }
 
@@ -80,12 +81,12 @@ int test_macos_images(void)
             main_at = i;
             /* dyld's list may hold the path as exec'd, not resolved: compare names */
             const char *want = strrchr(_dyld_get_image_name(0), '/'), *have = strrchr(m->path, '/');
-            CHECK((m->flags & MODULE_UUID_KNOWN) && want && have && strcmp(want, have) == 0);
+            CHECK((m->id_kind == MODULE_ID_MACHO_UUID) && want && have && strcmp(want, have) == 0);
         }
     }
     CHECK(regions == 1 && main_at < nimg && region_at < nimg);
     /* dyld first, outside the load order; it is in the cache on this OS */
-    CHECK(strcmp(imgs[0].path, "/usr/lib/dyld") == 0 && (imgs[0].flags & MODULE_UUID_KNOWN) &&
+    CHECK(strcmp(imgs[0].path, "/usr/lib/dyld") == 0 && (imgs[0].id_kind == MODULE_ID_MACHO_UUID) &&
           !(imgs[0].flags & MODULE_SHARED_CACHE));
     printf("test_macos_images: %zu images, main at %zu, region at %zu, dyld at 0x%llx\n", nimg, main_at, region_at,
            (unsigned long long)imgs[0].base);

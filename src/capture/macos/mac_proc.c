@@ -1,4 +1,4 @@
-/* The process side of the macOS backend (T1g): see mac_proc.h. macOS only
+/* The process side of the macOS backend: see mac_proc.h. macOS only
  * (libproc, Mach); no kperf or kdebug here. */
 #define _DARWIN_C_SOURCE 1 /* getgrouplist, F_SETNOSIGPIPE, NSIG under -std=c99 */
 
@@ -67,7 +67,8 @@ static int read_report(int fd, int rep[2], uint32_t timeout_ms)
 /* The forked child. Only async-signal-safe calls: the helper may have other
  * threads (kperf.framework), and nothing of the helper may run here: not its
  * restore guard (atexit, fatal-signal handlers), not stdio. */
-static void child_main(const LaunchSpec *spec, bool root, const gid_t *groups, int ngroups, int rel_fd, int st_fd)
+static void child_main(const LaunchSpec *spec, uid_t uid, gid_t gid, bool root, const gid_t *groups, int ngroups,
+                       int rel_fd, int st_fd)
 {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -86,8 +87,6 @@ static void child_main(const LaunchSpec *spec, bool root, const gid_t *groups, i
     for (int fd = 3; fd < maxfd; fd++)
         if (fd != rel_fd && fd != st_fd) close(fd);
 
-    uid_t uid = (uid_t)spec->uid;
-    gid_t gid = (gid_t)spec->gid;
     if (root) {
         if (setgroups(ngroups, groups) != 0) { child_report(st_fd, MAC_STAGE_IDS, errno); _exit(126); }
         if (setgid(gid) != 0) { child_report(st_fd, MAC_STAGE_IDS, errno); _exit(126); }
@@ -133,7 +132,10 @@ static int real_spawn_held(const LaunchSpec *spec, MacHeld *h, int *stage)
     h->release_fd = h->status_fd = -1;
     if (!spec || !spec->path || !spec->path[0] || !spec->argv || !spec->envp || !spec->cwd || !spec->cwd[0])
         return EINVAL;
-    if (spec->uid == 0 || spec->gid == 0) { *stage = MAC_STAGE_IDS; return EPERM; }
+    if (!spec->user) { *stage = MAC_STAGE_IDS; return EPERM; }
+    /* The connection's user (base/os_user.h), read before the fork. */
+    uint32_t suid = os_user_uid(spec->user), sgid = os_user_gid(spec->user);
+    if (suid == 0 || sgid == 0) { *stage = MAC_STAGE_IDS; return EPERM; }
 
     /* The groups are looked up here, before the fork: directory services are
      * not safe in the child. */
@@ -143,15 +145,15 @@ static int real_spawn_held(const LaunchSpec *spec, MacHeld *h, int *stage)
     if (root) {
         struct passwd pw, *res = NULL;
         char buf[4096];
-        if (getpwuid_r((uid_t)spec->uid, &pw, buf, sizeof buf, &res) == 0 && res) {
+        if (getpwuid_r((uid_t)suid, &pw, buf, sizeof buf, &res) == 0 && res) {
             int gl[NGROUPS_MAX], n = NGROUPS_MAX;
-            getgrouplist(res->pw_name, (int)spec->gid, gl, &n); /* -1 when cut short: keep what fits */
+            getgrouplist(res->pw_name, (int)sgid, gl, &n); /* -1 when cut short: keep what fits */
             if (n > NGROUPS_MAX) n = NGROUPS_MAX;
             for (int i = 0; i < n; i++) groups[ngroups++] = (gid_t)gl[i];
         }
-        if (ngroups == 0) groups[ngroups++] = (gid_t)spec->gid;
-    } else if (getuid() != (uid_t)spec->uid || geteuid() != (uid_t)spec->uid || getgid() != (gid_t)spec->gid ||
-               getegid() != (gid_t)spec->gid) {
+        if (ngroups == 0) groups[ngroups++] = (gid_t)sgid;
+    } else if (getuid() != (uid_t)suid || geteuid() != (uid_t)suid || getgid() != (gid_t)sgid ||
+               getegid() != (gid_t)sgid) {
         *stage = MAC_STAGE_IDS; /* not root: only our own identity */
         return EPERM;
     }
@@ -178,7 +180,7 @@ static int real_spawn_held(const LaunchSpec *spec, MacHeld *h, int *stage)
     if (pid == 0) {
         close(rel[1]); /* else the child would hold its own release pipe open */
         close(st[0]);
-        child_main(spec, root, groups, ngroups, rel[0], st[1]);
+        child_main(spec, (uid_t)suid, (gid_t)sgid, root, groups, ngroups, rel[0], st[1]);
         _exit(127);
     }
     close(rel[0]);
@@ -326,7 +328,7 @@ static int real_threads(uint32_t pid, MacThreadFn fn, void *arg)
         return ESRCH;
     }
     /* As the spike's refresh_threads: thread_identifier_info's thread_id is
-     * the 64-bit id kdebug logs (arg5). Names from proc_pidinfo (R1). */
+     * the 64-bit id kdebug logs (arg5). Names from proc_pidinfo. */
     for (mach_msg_type_number_t i = 0; i < count; i++) {
         thread_identifier_info_data_t info;
         mach_msg_type_number_t n = THREAD_IDENTIFIER_INFO_COUNT;
@@ -354,4 +356,9 @@ static const MacProc g_real = {
 
 const MacProc *mac_proc_real(void) { return &g_real; }
 
-bool backend_native_belongs(uint32_t pid, uint32_t uid) { return real_belongs(pid, uid) == 1; }
+/* The uid check of real_belongs against the connection's user. */
+bool backend_native_belongs(uint32_t pid, const OsUser *user)
+{
+    uint32_t uid = user ? os_user_uid(user) : 0;
+    return uid != 0 && real_belongs(pid, uid) == 1;
+}

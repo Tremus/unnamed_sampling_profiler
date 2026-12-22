@@ -1,5 +1,5 @@
 /*
- * r7_probe.c - throwaway (R7): what does it cost to get stack samples for more than one process?
+ * r7_probe.c - throwaway: what does it cost to get stack samples for more than one process?
  *
  * Build: cc -O1 -g -Wall -Wextra -o /tmp/r7/r7_probe tools/spike/r7_children/r7_probe.c
  * Run (root, via run.sh):  r7_probe <mode> <hz> <seconds> [nproc [nowait]]

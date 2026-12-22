@@ -7,7 +7,7 @@
 #include "session/session.h"
 #include "symbols/symbols.h"
 
-/* Per-line sample counts for the Source view (plan 4.9): the per-address hits
+/* Per-line sample counts for the Source view: the per-address hits
  * of one function (AggSource) mapped to lines of one file through symbols.h.
  * Pure data: nothing here touches CUI or the file system. */
 

@@ -1,4 +1,4 @@
-# R5 probe (throwaway): for each wait stack (action 2) print that thread's kd_buf records before it.
+# Stray-wait probe (throwaway, docs/research/stray-wait-stacks.md): for each wait stack (action 2) print that thread's kd_buf records before it.
 # usage: seq.py file.kdraw [window_us] [--all]   Stray = leaf not in the two blocking stacks / read / thread_start.
 import sys,struct,collections
 d=open(sys.argv[1],'rb').read(); WIN=float(sys.argv[2]) if len(sys.argv)>2 else 200

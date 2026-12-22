@@ -1,4 +1,4 @@
-/* Symbols-backed AggResolver (T2f), see agg_resolver.h. */
+/* Symbols-backed AggResolver, see agg_resolver.h. */
 #include <string.h>
 
 #include "session/agg_resolver.h"

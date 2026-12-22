@@ -1,8 +1,8 @@
 #!/bin/sh
-# R7 root probes. Run as your own user from the repo root:  tools/spike/r7_children/run.sh
+# Root probes for stacks of followed children (kperf pid filter -1). Run as your own user from the repo root:  tools/spike/r7_children/run.sh
 # It asks for your password once (sudo -v), builds /tmp/r7/r7_probe, runs 13 probes of 4-6 s each, each under
 # perl alarm 30 (about 80 s in all), resets kperf and kdebug at the end, and prints the results.
-# Paste everything from "R7 BEGIN" to "R7 END" back. Stop early with Ctrl-C: the trap resets and kills strays.
+# Paste everything from "BEGIN" to "END" back. Stop early with Ctrl-C: the trap resets and kills strays.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=/tmp/r7
@@ -26,7 +26,7 @@ cleanup() {
 }
 trap 'cleanup; exit 130' INT TERM
 {
-echo "R7 BEGIN $(date '+%F %T') $(sw_vers -productVersion) $(sw_vers -buildVersion) ncpu=$(sysctl -n hw.ncpu) uptime:$(uptime | sed 's/.*load/load/')"
+echo "BEGIN $(date '+%F %T') $(sw_vers -productVersion) $(sw_vers -buildVersion) ncpu=$(sysctl -n hw.ncpu) uptime:$(uptime | sed 's/.*load/load/')"
 run limits
 run off 1000 4 4
 run single 1000 4 4
@@ -40,7 +40,7 @@ run multi 10000 4 4
 run rotate 1000 4 4
 run single 10000 4 8
 run all 10000 4 8
-echo "R7 END"
+echo "END"
 } 2>&1 | tee "$out/results.txt"
 cleanup >/dev/null 2>&1
 echo "--- strays (expect none):"

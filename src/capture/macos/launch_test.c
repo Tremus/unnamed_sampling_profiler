@@ -1,4 +1,4 @@
-/* T1g: launching held and as the user, releasing, attaching and the exit
+/* Launching held and as the user, releasing, attaching and the exit
  * watch, unprivileged: the real process layer (mac_proc.c) launches as the
  * test's own user, the backend runs over a fake system layer with no kernel
  * tracing. Lives here, not in tests/, because it names the kdebug system
@@ -134,6 +134,17 @@ static bool reaped(int32_t pid)
 
 static const char *const g_env[] = { "PATH=/usr/bin:/bin", "FOO=bar", NULL };
 
+/* The users a spec runs as: this process's, another uid, and a zeroed one
+ * (uid and gid 0, what os_user_from_ids refuses to make). */
+static OsUser g_me_user, g_other_user, g_zero_user;
+
+static void users_init(void)
+{
+    os_user_current(&g_me_user);
+    os_user_from_ids(&g_other_user, (uint32_t)getuid() + 1, (uint32_t)getgid() ? (uint32_t)getgid() : 20u);
+    memset(&g_zero_user, 0, sizeof g_zero_user);
+}
+
 static LaunchSpec spec_for(const char *const *argv)
 {
     LaunchSpec s;
@@ -142,8 +153,7 @@ static LaunchSpec spec_for(const char *const *argv)
     s.argv = argv;
     s.envp = g_env;
     s.cwd = g_dir;
-    s.uid = (uint32_t)getuid();
-    s.gid = (uint32_t)getgid();
+    s.user = &g_me_user;
     return s;
 }
 
@@ -332,12 +342,12 @@ static void test_refusals(void)
     LaunchSpec s = spec_for(argv);
     MacHeld h;
     int stage = -1;
-    s.uid = (uint32_t)getuid() + 1; /* someone else: only root may, and only to the user */
+    s.user = &g_other_user; /* someone else: only root may, and only to the user */
     CHECK(p->spawn_held(&s, &h, &stage) == EPERM && stage == MAC_STAGE_IDS && h.pid == 0);
-    s.uid = 0;
+    s.user = &g_zero_user; /* uid and gid 0 */
     CHECK(p->spawn_held(&s, &h, &stage) == EPERM && stage == MAC_STAGE_IDS && h.pid == 0);
     s = spec_for(argv);
-    s.gid = 0;
+    s.user = NULL;
     CHECK(p->spawn_held(&s, &h, &stage) == EPERM && h.pid == 0);
     s = spec_for(argv);
     s.cwd = "/nonexistent-t1g-dir";
@@ -356,11 +366,13 @@ static void test_belongs(void)
     const MacProc *p = mac_proc_real();
     uint32_t me = (uint32_t)getuid();
     CHECK(p->belongs((uint32_t)getpid(), me) == 1);
-    CHECK(backend_native_belongs((uint32_t)getpid(), me));
+    CHECK(backend_native_belongs((uint32_t)getpid(), &g_me_user));
+    CHECK(!backend_native_belongs((uint32_t)getpid(), &g_other_user));
+    CHECK(!backend_native_belongs((uint32_t)getpid(), &g_zero_user));
     CHECK(p->belongs((uint32_t)getpid(), me + 1) == 0);
     CHECK(p->belongs((uint32_t)getpid(), 0) == 0);
-    CHECK(!backend_native_belongs(1, me)); /* launchd: root's */
-    CHECK(!backend_native_belongs(0, me));
+    CHECK(!backend_native_belongs(1, &g_me_user)); /* launchd: root's */
+    CHECK(!backend_native_belongs(0, &g_me_user));
     uint32_t ruid = 99;
     CHECK(p->owner((uint32_t)getpid(), &ruid) == 0 && ruid == me);
 
@@ -469,10 +481,10 @@ static void test_backend_launch_fails(void)
     b = mac_backend_create(&fake_sys, NULL);
     mac_backend_set_proc(b, wrapped());
     s = spec_for(argv);
-    s.uid = 0;
+    s.user = &g_zero_user;
     CHECK(b->ops->launch(b, &cfg, &s, &pid) == BACKEND_ERR_PERMISSION);
     s = spec_for(argv);
-    s.uid = (uint32_t)getuid() + 1;
+    s.user = &g_other_user;
     CHECK(b->ops->launch(b, &cfg, &s, &pid) == BACKEND_ERR_PERMISSION);
     s = spec_for(argv);
     s.path = "";
@@ -541,6 +553,7 @@ static void test_backend_attach(void)
 int test_macos_launch(void)
 {
     failures = 0;
+    users_init();
     char tmpl[] = "/tmp/prof_t1g_XXXXXX";
     if (!mkdtemp(tmpl) || !realpath(tmpl, g_dir)) {
         fprintf(stderr, "launch_test: no temporary directory\n");

@@ -7,7 +7,7 @@
 
 #include "base/arena.h"
 
-/* Mach-O reader (plan 3.5 first bullet, 5.4 item 8). Our own parser; no dyld,
+/* Mach-O reader. Our own parser; no dyld,
  * no CoreSymbolication, no <mach-o/...> headers, so it builds on any host.
  *
  * The file is untrusted input. Every offset and size read from it is checked
@@ -118,7 +118,7 @@ typedef struct {
 } MachOSymbol;
 
 /* One import stub: a slot of a section of type S_SYMBOL_STUBS (__stubs,
- * __auth_stubs), named by the indirect symbol table. Its plan name is
+ * __auth_stubs), named by the indirect symbol table. Its name is
  * "DYLD-STUB$$" + symbol with the underscore removed. Stubs the indirect
  * table does not name (local, absolute) are left out. */
 typedef struct {

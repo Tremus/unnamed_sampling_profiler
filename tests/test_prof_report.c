@@ -1,5 +1,5 @@
-/* prof-dump's thread table, fed from the recorded raw traces (T1c) through the
- * decoder: every thread of the target must get a row (T5f). */
+/* prof-dump's thread table, fed from the recorded raw traces through the
+ * decoder: every thread of the target must get a row. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

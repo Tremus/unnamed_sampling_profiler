@@ -10,6 +10,9 @@
 #include "capture/fake/fake_modules.h"
 #include "session/ingest.h"
 
+/* The fake backend only checks that LaunchSpec.user is set. */
+static const OsUser zero_user;
+
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
@@ -122,8 +125,8 @@ static bool load_stream(Fixture *f)
         return false;
     static const char *argv[] = { "/fake/bin/target", NULL };
     static const char *envp[] = { NULL };
-    CaptureConfig cfg = { 1000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN };
-    LaunchSpec ls = { "/fake/bin/target", argv, envp, "/", 501, 20 };
+    CaptureConfig cfg = { 1000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN, NULL };
+    LaunchSpec ls = { "/fake/bin/target", argv, envp, "/", &zero_user };
     uint32_t pid = 0;
     if (b->ops->launch(b, &cfg, &ls, &pid) != BACKEND_OK) {
         b->ops->destroy(b);

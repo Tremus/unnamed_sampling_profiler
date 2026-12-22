@@ -1,4 +1,4 @@
-/* Source view (plan 3.3, 4.9): the selected function's source file with the
+/* Source view: the selected function's source file with the
  * samples of each line in a heat gutter, or the reason there is nothing to
  * show (nothing selected, no debug information, file missing).
  *
@@ -26,6 +26,12 @@
 #include "ui/source_cache.h"
 #include "ui/source_heat.h"
 #include "ui/view.h"
+
+#ifdef _WIN32
+#define SRC_NEED_SYMBOLS "Per-line counts need debug symbols (a PDB) that match the binary."
+#else
+#define SRC_NEED_SYMBOLS "Per-line counts need a dSYM whose UUID matches the binary."
+#endif
 
 enum { ROW_H = 18, HEAD_H = 22, STRIP_W = 12, MAX_COLS = 400 };
 
@@ -277,7 +283,7 @@ static void message(ViewCtx *vc, const char *title, const char *l1, const char *
 }
 
 /* When the file cannot be shown: the function's totals from its AggSource
- * (T4l), so the counts are visible without lines. Nothing when there is no
+ * so the counts are visible without lines. Nothing when there is no
  * result for this very function. */
 static void counts_line(ViewCtx *vc, const AggFuncKey *key)
 {
@@ -468,7 +474,7 @@ void view_source_draw(ViewCtx *vc)
         char l1[256], l2[320];
         snprintf(l1, sizeof l1, "No debug information for %s: its line table is missing, so there is no source to show.",
                  mod[0] ? mod : "this module");
-        snprintf(l2, sizeof l2, "%s%s", have_mi && mi.error && mi.error[0] ? "Reason: " : "Per-line counts need a dSYM whose UUID matches the binary.",
+        snprintf(l2, sizeof l2, "%s%s", have_mi && mi.error && mi.error[0] ? "Reason: " : SRC_NEED_SYMBOLS,
                  have_mi && mi.error && mi.error[0] ? mi.error : "");
         message(vc, name, l1, l2);
         counts_line(vc, key);

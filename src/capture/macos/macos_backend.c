@@ -1,6 +1,6 @@
-/* macOS capture backend (plan 4.6, 5.2, 5.3): the Backend state machine, the
+/* macOS capture backend: the Backend state machine, the
  * read loop and the output queue, over a KdSys system layer. The kernel side
- * is kd_session.c; turning kd_bufs into events is decode.c (T1e). */
+ * is kd_session.c; turning kd_bufs into events is decode.c. */
 #include "capture/macos/macos_backend.h"
 
 #include <errno.h>
@@ -38,7 +38,7 @@ typedef struct {
     uint64_t    last_ns;      /* time of the last queued record */
     uint64_t    dropped, dropped_ns;
     uint64_t    next_check_ns;
-    /* T1g: the process side (mac_proc.h); NULL in the T1d tests and selfcheck. */
+    /* The process side (mac_proc.h); NULL in the backend tests and selfcheck. */
     const MacProc *proc;
     uint32_t    uid;          /* whose the target must stay (set-id check) */
     int         exit_h;       /* exit watch handle, -1 when none */
@@ -185,7 +185,7 @@ static void finish(MacBackend *m, StopReason reason, uint64_t t, int read_err);
 
 /* Hand n kd_bufs to the decoder; end the capture when it says so. False when
  * it ended. The set-id check at an exec, of the target and of followed
- * children, is the decoder's (T1f: decode.h "Set-id"); here an exec of the
+ * children, is the decoder's (decode.h "Set-id"); here an exec of the
  * target only turns on the periodic backstop check (pump) for a launched
  * target whose exec the launch did not see complete. */
 static bool feed(MacBackend *m, const KdBuf *ev, size_t n)
@@ -195,7 +195,7 @@ static bool feed(MacBackend *m, const KdBuf *ev, size_t n)
             if ((ev[i].debugid & KDBG_EVENTID_MASK) == KD_EV_EXEC && (uint32_t)ev[i].arg1 == m->pid)
                 m->checks_on = true; /* exec'd: the fork's own taint is gone */
     if (n) decode_batch(m->dec, ev, n, &m->sink);
-    uint32_t why = decode_ended(m->dec); /* T1f: the target and followed children exited, or set-id */
+    uint32_t why = decode_ended(m->dec); /* the target and followed children exited, or set-id */
     if (why) {
         finish(m, (StopReason)why, now_ns(m), 0);
         return false;
@@ -336,7 +336,7 @@ static BackendStatus check_start(const MacBackend *m, const CaptureConfig *cfg, 
     return BACKEND_OK;
 }
 
-/* What follows EVENT_CAPTURE_STARTED directly, at its time (plan 4.6 "Order"):
+/* What follows EVENT_CAPTURE_STARTED directly, at its time:
  * the target's exec and, at attach, its threads. */
 typedef void (*SeedFn)(MacBackend *m, uint64_t t, void *arg);
 
@@ -359,11 +359,11 @@ static BackendStatus start_trace(MacBackend *m, const CaptureConfig *cfg, uint32
     dc.flags = m->flags;
     dc.action_timer = KD_ACTION_TIMER;
     dc.action_wait = KD_ACTION_WAIT;
-    dc.mode = mode;                        /* T1f: the set-id check of followed */
+    dc.mode = mode;                        /* the set-id check of followed */
     dc.proc_info = m->sys->proc_info;      /* children; the uid follows with */
     dc.proc_ctx = m->sys->ctx;             /* decode_set_uid */
     if (m->sys->shared_cache && m->sys->shared_cache(m->sys->ctx, dc.cache_uuid, &dc.cache_size) != 0)
-        dc.cache_size = 0; /* T1h: the length of a cache with our UUID; else unknown */
+        dc.cache_size = 0; /* the length of a cache with our UUID; else unknown */
     m->dec = decode_create(&dc);
     if (!m->dec) {
         kds_teardown(&m->ks);
@@ -387,7 +387,7 @@ static void start_undo(MacBackend *m)
     m->state = MB_NEW;
 }
 
-/* T1f: every thread that existed at KERN_KDENABLE, from KERN_KDTHRMAP (read
+/* Every thread that existed at KERN_KDENABLE, from KERN_KDTHRMAP (read
  * once; the kernel frees it), so the decoder knows the pid of threads that
  * were never seen created (wakers, the held launch child) and no longer
  * believes a kperf stack's pid. A launch announces the target's thread (the
@@ -413,7 +413,7 @@ static void seed_thread_map(MacBackend *m, uint64_t t)
     free(map);
 }
 
-/* T1f: the target's unique id, which the decoder's set-id check compares at
+/* The target's unique id, which the decoder's set-id check compares at
  * each exec (the stream gives it only with a NEWTHREAD of the target; an
  * attached target may have none). Unreadable: left unknown, so an exec of the
  * target then fails the check (fails closed). */
@@ -441,7 +441,7 @@ static void start_events(MacBackend *m, uint64_t t, uint64_t wall, SeedFn seed, 
     e.flags = m->flags;
     insert(m, &e);
     if (seed) seed(m, t, arg);
-    seed_thread_map(m, t); /* T1f */
+    seed_thread_map(m, t);
     if (m->ks.held_before) {
         if (m->ks.holder_pid > 0)
             insert_message(m, t, SEVERITY_WARNING, MESSAGE_SESSION_IN_USE,
@@ -534,7 +534,7 @@ static void seed_thread(void *arg, uint64_t tid, const char *name)
     e.tid = tid;
     e.pid = c->m->pid;
     insert(c->m, &e);
-    decode_seed_thread(c->m->dec, tid, c->m->pid, c->t, NULL); /* T1f: its pid is the kernel's, not guessed */
+    decode_seed_thread(c->m->dec, tid, c->m->pid, c->t, NULL); /* its pid is the kernel's, not guessed */
     size_t n = 0;
     while (n < THREAD_NAME_MAX && name[n]) n++;
     if (n == 0) return;
@@ -551,7 +551,7 @@ static void seed_thread(void *arg, uint64_t tid, const char *name)
     insert(c->m, nm);
 }
 
-/* T1h: one module from the task's dyld image list (kd_sys.h images); the
+/* One module from the task's dyld image list (kd_sys.h images); the
  * decoder notes it (dyld_note) as it inserts it. */
 static void seed_module(void *arg, const RecordHeader *rec)
 {
@@ -565,7 +565,7 @@ static void seed_launch(MacBackend *m, uint64_t t, void *arg)
 }
 
 /* Attach: exec path, then the threads from the task port, or
- * MESSAGE_NO_INSPECTION when it is refused (plan 5.4.4). T1h adds the modules
+ * MESSAGE_NO_INSPECTION when it is refused. Then the modules
  * here (the dyld image list, from the task port as well). */
 static void seed_attach(MacBackend *m, uint64_t t, void *arg)
 {
@@ -573,12 +573,12 @@ static void seed_attach(MacBackend *m, uint64_t t, void *arg)
     char path[PATH_LEN_MAX + 1];
     if (m->proc->exec_path(m->pid, path, sizeof path) != 0) path[0] = 0;
     insert_exec(m, t, path);
-    if (m->sys->images) /* T1h: the modules in load order; a refused task port fails threads too */
+    if (m->sys->images) /* the modules in load order; a refused task port fails threads too */
         m->sys->images(m->sys->ctx, (int32_t)m->pid, t, seed_module, m);
     SeedCtx c = { m, t };
     int e = m->proc->threads(m->pid, seed_thread, &c);
     m->threads_listed = e == 0; /* else the thread map announces them, unnamed */
-    if (e == 0) decode_seed_done(m->dec); /* T1f: every target thread is known: no pid guesses */
+    if (e == 0) decode_seed_done(m->dec); /* every target thread is known: no pid guesses */
     if (e)
         insert_message_pid(m, t, m->pid, SEVERITY_WARNING, MESSAGE_NO_INSPECTION,
                            "the target (pid %u) does not allow inspection (errno %d): its threads and modules "
@@ -595,7 +595,7 @@ static BackendStatus launch_status(int stage, int err)
 }
 
 /* Fork the target held as the user, set up tracing of its pid, then release
- * it, so sampling runs before its first instruction (plan 3.1). */
+ * it, so sampling runs before its first instruction. */
 static BackendStatus mac_launch(Backend *b, const CaptureConfig *cfg, const LaunchSpec *spec, uint32_t *pid)
 {
     MacBackend *m = (MacBackend *)b;
@@ -605,7 +605,8 @@ static BackendStatus mac_launch(Backend *b, const CaptureConfig *cfg, const Laun
     if (st != BACKEND_OK) return st;
     if (!spec || !spec->path || !spec->path[0] || !spec->cwd || !spec->cwd[0] || !spec->argv || !spec->envp)
         return BACKEND_ERR_INVALID;
-    if (spec->uid == 0 || spec->gid == 0) return BACKEND_ERR_PERMISSION; /* never root */
+    if (!spec->user || os_user_uid(spec->user) == 0 || os_user_gid(spec->user) == 0)
+        return BACKEND_ERR_PERMISSION; /* never root */
 
     MacHeld h;
     int stage = 0;
@@ -633,9 +634,9 @@ static BackendStatus mac_launch(Backend *b, const CaptureConfig *cfg, const Laun
         m->proc->discard(&h); /* reaped already when its execve failed */
         return launch_status(stage, e);
     }
-    m->uid = spec->uid;
-    decode_set_uid(m->dec, m->uid); /* T1f */
-    set_target_uniq(m);             /* T1f */
+    m->uid = os_user_uid(spec->user);
+    decode_set_uid(m->dec, m->uid);
+    set_target_uniq(m);
     m->exit_h = wh;
     /* Exec'd: the fork's taint (its own setuid) is gone, so the periodic check
      * may run. Still in execve: the exec record turns it on (feed). */
@@ -657,7 +658,7 @@ static BackendStatus mac_launch(Backend *b, const CaptureConfig *cfg, const Laun
 static BackendStatus mac_attach(Backend *b, const CaptureConfig *cfg, uint32_t pid)
 {
     MacBackend *m = (MacBackend *)b;
-    if (!m->proc) return mac_backend_start(b, cfg, pid, CAPTURE_ATTACHED); /* T1d tests, selfcheck */
+    if (!m->proc) return mac_backend_start(b, cfg, pid, CAPTURE_ATTACHED); /* backend tests, selfcheck */
     BackendStatus st = check_start(m, cfg, pid);
     if (st != BACKEND_OK) return st;
     int wh = -1;
@@ -677,8 +678,8 @@ static BackendStatus mac_attach(Backend *b, const CaptureConfig *cfg, uint32_t p
         return gone ? BACKEND_ERR_NO_PROCESS : BACKEND_ERR_PERMISSION;
     }
     m->uid = ruid;
-    decode_set_uid(m->dec, m->uid); /* T1f */
-    set_target_uniq(m);             /* T1f */
+    decode_set_uid(m->dec, m->uid);
+    set_target_uniq(m);
     m->exit_h = wh;
     m->checks_on = true;
     uint64_t wall = m->sys->wall_ns(m->sys->ctx);
@@ -815,8 +816,7 @@ static void mac_destroy(Backend *b)
     kds_teardown(&m->ks); /* no-op unless a failure left it configured */
     if (m->dec) decode_destroy(m->dec);
     /* A launched target is left unreaped: it belongs to the helper's
-     * connection, which SIGTERMs it on disconnect and then reaps it (plan 4.6
-     * "Disconnect"); until then the zombie keeps its pid from reuse. */
+     * connection, which SIGTERMs it on disconnect and then reaps it; until then the zombie keeps its pid from reuse. */
     if (m->proc && m->exit_h >= 0) m->proc->unwatch(m->exit_h);
     free(m->rd);
     free(m->out);

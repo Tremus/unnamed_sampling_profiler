@@ -6,8 +6,7 @@
 
 #include "session/session.h"
 
-/* The link between the helper's event stream and one Session (plan 4.1, 4.7,
- * 4.9). A Feed owns the connection to the helper and the session's ingest
+/* The link between the helper's event stream and one Session. A Feed owns the connection to the helper and the session's ingest
  * thread, which is the session's only writer: it reads records, appends them
  * with session_ingest, publishes after every batch and at every wake, forwards
  * the GUI's commands, and wakes the UI after a publish. The UI thread never
@@ -36,12 +35,14 @@ Feed *feed_create(Session *session, void (*wake)(void *user), void *user);
  * feed spawned, release nothing else (the caller calls session_release). */
 void feed_destroy(Feed *f);
 
-/* Connect to the helper's socket (the default path for the user: SOCKET_PATH_FORMAT)
- * on the ingest thread; the state follows. */
+/* Connect to the helper's endpoint (ipc_default_endpoint for the user, or a
+ * private one) on the ingest thread; the state follows. The default endpoint
+ * is connected with IPC_CONNECT_PRIVILEGED_SERVER, any other not. */
 bool feed_connect(Feed *f, const char *socket_path);
-/* Start `<helper_path> --fake --once` with a private socket in a fresh
- * temporary directory, connect to it and launch the synthetic target (pid
- * FAKE_PID_TARGET) at rate_hz. helper_path is the profiler-helper binary. */
+/* Start `<helper_path> --fake --once` (helper_path is used as given: no PATH
+ * search) on a private endpoint, connect to it and launch the synthetic target (pid
+ * FAKE_PID_TARGET) at rate_hz. The endpoint is a socket in a fresh temporary
+ * directory (POSIX) or a pipe named from 128 random bits (Windows); the connect checks its server is the helper this call started. */
 bool feed_start_fake(Feed *f, const char *helper_path, uint32_t rate_hz);
 
 /* UI thread: queue a command record (protocol.h CMD_*, h.size right) for the
@@ -54,6 +55,9 @@ bool feed_record_ok(const void *rec);
 bool feed_last_reply(Feed *f, uint32_t *seq, int32_t *status);
 
 FeedState feed_state(const Feed *f);
+/* How many connect requests the ingest thread has started (feed_connect, feed_start_fake). Lets
+ * the UI tell "failed again" from "has not looked yet" when the state is FEED_NO_HELPER. */
+uint32_t feed_attempts(const Feed *f);
 /* A one-line explanation for the status line ("no capture helper is running at
  * <path>", ...), copied into buf. Empty when there is nothing to say. */
 void feed_message(const Feed *f, char *buf, uint32_t cap);

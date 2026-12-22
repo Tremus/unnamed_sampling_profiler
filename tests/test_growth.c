@@ -1,13 +1,12 @@
-/* Arena growth, clean stop and clear (src/session/ingest.c, T2c): chaining
+/* Arena growth, clean stop and clear (src/session/ingest.c): chaining
  * during ingest, a reservation failure ending the capture with the data kept,
  * clear followed by more ingest, pause gaps, and a reader thread across a
  * clear (run under ThreadSanitizer). Hand-built streams, tiny reserve. */
-#include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "base/os_thread.h"
 #include "session/ingest.h"
 
 #define CHECK(cond) \
@@ -338,7 +337,7 @@ static void *writer_main(void *arg)
         }
         session_publish(&g->s);
         if (i % 4096 < 64)
-            sched_yield();
+            os_yield();
     }
     session_publish(&g->s);
     return NULL;
@@ -351,7 +350,7 @@ static void *reader_main(void *arg)
     while (!atomic_load_acquire_u32(&sh->rquit)) {
         if (atomic_load_acquire_u32(&sh->hold)) {
             atomic_store_release_u32(&sh->held, 1u);
-            sched_yield();
+            os_yield();
             continue;
         }
         atomic_store_release_u32(&sh->held, 0u);
@@ -362,7 +361,7 @@ static void *reader_main(void *arg)
             if (c->time_ns >= snap.time_ns)
                 break;
             (void)session_node(s, c->node)->addr;
-            sh->scanned++;
+            atomic_store_release_u64(&sh->scanned, sh->scanned + 1);
         }
         for (uint32_t m = 0; m < snap.marks; m++)
             (void)((const SessionMark *)seg_at(&s->marks, m))->kind;
@@ -388,28 +387,32 @@ static int test_reader_across_clear(void)
     Shared sh;
     memset(&sh, 0, sizeof sh);
     sh.g = g;
-    pthread_t w, r;
-    CHECK(pthread_create(&w, NULL, writer_main, &sh) == 0);
-    CHECK(pthread_create(&r, NULL, reader_main, &sh) == 0);
+    OsThread w, r;
+    CHECK(os_thread_start(&w, writer_main, &sh));
+    CHECK(os_thread_start(&r, reader_main, &sh));
+    /* the reader has scanned something before the first clear (os_yield may return at once) */
+    for (int i = 0; i < 5000 && atomic_load_acquire_u64(&sh.scanned) == 0; i++)
+        os_sleep_ms(1); /* bounded: a few seconds, then the CHECK below fails */
+    CHECK(atomic_load_acquire_u64(&sh.scanned) > 0);
     for (uint32_t round = 1; round <= 6; round++) {
         for (int k = 0; k < 200; k++)
-            sched_yield();
+            os_yield();
         /* UI thread: park the reader, ask, wait for the epoch, let it go on */
         atomic_store_release_u32(&sh.hold, 1u);
         while (!atomic_load_acquire_u32(&sh.held))
-            sched_yield();
+            os_yield();
         uint32_t want = session_request_clear(&g->s);
         CHECK(want == round);
         while (session_epoch(&g->s) != want)
-            sched_yield();
+            os_yield();
         atomic_store_release_u32(&sh.hold, 0u);
     }
     atomic_store_release_u32(&sh.done, 1u);
-    pthread_join(w, NULL);
+    os_thread_join(&w);
     atomic_store_release_u32(&sh.rquit, 1u);
-    pthread_join(r, NULL);
+    os_thread_join(&r);
     CHECK(session_epoch(&g->s) == 6u);
-    CHECK(sh.scanned > 0);
+    CHECK(atomic_load_acquire_u64(&sh.scanned) > 0);
     session_release(&g->s);
     free(g);
     return failures;

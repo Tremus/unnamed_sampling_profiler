@@ -1,18 +1,32 @@
-/* The helper over a real Unix socket: runs `profiler-helper --fake`, drives
- * start, pause, resume, stop, checks the stream, rejects malformed and
- * oversized records, and checks back-pressure accounting. */
+/* The helper over a real connection (a Unix socket, a named pipe on
+ * Windows): runs `profiler-helper --fake`, drives start, pause, resume, stop,
+ * checks the stream, rejects malformed and oversized records, and checks
+ * back-pressure accounting. */
+#if !defined(_WIN32) && !defined(__APPLE__)
+#define _POSIX_C_SOURCE 200809L /* unlink, access under -std=c99 (glibc) */
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
+#include "base/os_file.h"
+#include "base/os_proc.h"
+#include "base/os_thread.h"
+#include "base/os_time.h"
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
 #include "ipc/protocol.h"
 #include "ipc/transport.h"
+#include "ipc/transport_chan.h"
+#ifdef _WIN32
+/* WaitNamedPipeW, in wait_endpoint only. After the project headers: winerror.h
+ * defines SEVERITY_ERROR, an enumerator of capture/events.h. */
+#include <windows.h>
+#endif
 
 #ifndef HELPER_PATH
 #define HELPER_PATH "profiler-helper"
@@ -23,41 +37,67 @@
 
 static int failures;
 
-static pid_t start_helper(const char *sock, const char *extra1, const char *extra2)
+/* Remove a stale socket file (POSIX); nothing on Windows, where a pipe goes
+ * with its server. */
+static void clear_endpoint(const char *sock)
 {
-    pid_t p = fork();
-    if (p == 0) {
-        char *args[10];
-        int n = 0;
-        args[n++] = (char *)HELPER_PATH;
-        args[n++] = (char *)"--fake";
-        args[n++] = (char *)"--socket";
-        args[n++] = (char *)sock;
-        if (extra1) args[n++] = (char *)extra1;
-        if (extra2) args[n++] = (char *)extra2;
-        args[n] = NULL;
-        execv(HELPER_PATH, args);
-        _exit(127);
+#ifdef _WIN32
+    (void)sock;
+#else
+    unlink(sock);
+#endif
+}
+
+static OsProc start_helper(const char *sock, const char *extra1, const char *extra2)
+{
+    const char *args[8];
+    int n = 0;
+    args[n++] = HELPER_PATH;
+    args[n++] = "--fake";
+    args[n++] = "--socket";
+    args[n++] = sock;
+    if (extra1) args[n++] = extra1;
+    if (extra2) args[n++] = extra2;
+    args[n] = NULL;
+    OsProc p;
+    if (os_proc_spawn(&p, HELPER_PATH, args) != OS_OK) {
+        fprintf(stderr, "cannot start %s\n", HELPER_PATH);
+        failures++;
     }
     return p;
 }
 
-static void stop_helper(pid_t p)
+/* SIGTERM (TerminateProcess on Windows), then wait. */
+static void stop_helper(OsProc *p)
 {
-    if (p <= 0) return; /* a failed fork must not become kill(-1) */
-    kill(p, SIGTERM);
-    int st;
-    waitpid(p, &st, 0);
+    if (p->pid == 0) return; /* not started */
+    os_proc_terminate(p);
+    os_proc_wait(p, OS_WAIT_FOREVER, NULL);
 }
 
 static bool connect_to(IpcConn *c, const char *sock)
 {
+    memset(c, 0, sizeof *c);
     for (int i = 0; i < 500; i++) {
-        int fd = ipc_connect(sock);
-        if (fd >= 0) return ipc_conn_init(c, fd, 1u << 20);
-        usleep(10000);
+        IpcHandle h;
+        if (ipc_connect(sock, 0, &h) == IPC_OK) return ipc_conn_init(c, h, 1u << 20);
+        os_sleep_ms(10);
     }
     return false;
+}
+
+/* All n bytes through the raw channel (they may not be a valid record),
+ * waiting for room. */
+static bool raw_write(IpcConn *c, const void *buf, size_t n)
+{
+    const uint8_t *p = buf;
+    for (int i = 0; n && i < 2000; i++) {
+        ptrdiff_t r = ipc_chan_write(c->ch, p, n);
+        if (r == IPC_CHAN_ERROR) return false;
+        if (r > 0) { p += r; n -= (size_t)r; continue; }
+        os_sleep_ms(1);
+    }
+    return n == 0;
 }
 
 static bool send_hello(IpcConn *c, uint32_t version)
@@ -78,7 +118,8 @@ static bool open_session(IpcConn *c, const char *sock)
     const RecordHeader *r;
     if (ipc_conn_recv(c, 3000, &r) != IPC_REC_OK || r->type != PROTO_HELLO) return false;
     const ProtoHello *h = (const ProtoHello *)(const void *)r;
-    if (h->magic != PROTOCOL_MAGIC || h->version != PROTOCOL_VERSION || h->uid != (uint32_t)getuid()) return false;
+    if (h->magic != PROTOCOL_MAGIC || h->version != PROTOCOL_VERSION || h->reserved[0] != 0 || h->reserved[1] != 0)
+        return false;
     return send_hello(c, PROTOCOL_VERSION);
 }
 
@@ -183,8 +224,8 @@ static bool closed_by_peer(IpcConn *c)
 
 static void test_session(const char *sock)
 {
-    unlink(sock);
-    pid_t hp = start_helper(sock, NULL, NULL);
+    clear_endpoint(sock);
+    OsProc hp = start_helper(sock, NULL, NULL);
     IpcConn c;
     CHECK(open_session(&c, sock));
     Rec ev = {0};
@@ -289,7 +330,7 @@ static void test_session(const char *sock)
     }
     free(ev.data);
     ipc_conn_close(&c);
-    stop_helper(hp);
+    stop_helper(&hp);
 }
 
 static void expect_rejected(const char *sock, const void *bytes, size_t len, bool hello_first, const char *what)
@@ -301,18 +342,15 @@ static void expect_rejected(const char *sock, const void *bytes, size_t len, boo
     bool ok = true;
     if (hello_first) ok = send_hello(&c, PROTOCOL_VERSION);
     /* raw write: the bytes may not be a valid record */
-    if (ok && len) {
-        ssize_t n = write(c.fd, bytes, len);
-        (void)n;
-    }
+    if (ok && len) (void)raw_write(&c, bytes, len);
     if (!closed_by_peer(&c)) { fprintf(stderr, "not closed: %s\n", what); failures++; }
     ipc_conn_close(&c);
 }
 
 static void test_malformed(const char *sock)
 {
-    unlink(sock);
-    pid_t hp = start_helper(sock, NULL, NULL);
+    clear_endpoint(sock);
+    OsProc hp = start_helper(sock, NULL, NULL);
     /* after each rejection a fresh connection must be served */
     uint32_t w[16];
 
@@ -332,7 +370,7 @@ static void test_malformed(const char *sock)
     expect_rejected(sock, w, 16, true, "helper-to-GUI type");
     memset(w, 0, sizeof w); w[0] = 16; w[1] = CMD_PAUSE;
     expect_rejected(sock, w, 16, false, "first record not hello");
-    memset(w, 0, sizeof w); w[0] = 24; w[1] = CMD_HELLO; w[2] = PROTOCOL_MAGIC; w[3] = 2;
+    memset(w, 0, sizeof w); w[0] = 24; w[1] = CMD_HELLO; w[2] = PROTOCOL_MAGIC; w[3] = PROTOCOL_VERSION + 1;
     expect_rejected(sock, w, 24, false, "wrong version");
     memset(w, 0, sizeof w); w[0] = 24; w[1] = CMD_HELLO; w[2] = 0x12345678; w[3] = PROTOCOL_VERSION;
     expect_rejected(sock, w, 24, false, "wrong magic");
@@ -343,7 +381,7 @@ static void test_malformed(const char *sock)
     memset(w, 0, sizeof w); w[0] = 16; w[1] = CMD_PAUSE; w[3] = 0xdead;
     expect_rejected(sock, w, 16, true, "CmdSimple reserved");
     memset(w, 0, sizeof w); w[0] = 24; w[1] = CMD_HELLO; w[2] = PROTOCOL_MAGIC; w[3] = PROTOCOL_VERSION; w[4] = 77;
-    expect_rejected(sock, w, 24, false, "hello uid nonzero");
+    expect_rejected(sock, w, 24, false, "hello reserved[0] nonzero (version 1's uid)");
     memset(w, 0, sizeof w); w[0] = 24; w[1] = CMD_HELLO; w[2] = PROTOCOL_MAGIC; w[3] = PROTOCOL_VERSION; w[5] = 99;
     expect_rejected(sock, w, 24, false, "hello reserved nonzero");
     {
@@ -365,18 +403,18 @@ static void test_malformed(const char *sock)
         CmdSimple m;
         memset(&m, 0, sizeof m);
         m.h.size = sizeof m; m.h.type = CMD_PAUSE; m.seq = 2;
-        CHECK(write(c.fd, &m, 5) == 5);
-        usleep(30000);
-        CHECK(write(c.fd, (const char *)&m + 5, sizeof m - 5) == (ssize_t)(sizeof m - 5));
+        CHECK(raw_write(&c, &m, 5));
+        os_sleep_ms(30);
+        CHECK(raw_write(&c, (const char *)&m + 5, sizeof m - 5));
         CHECK(wait_reply(&c, NULL, 2, &rep) && rep.status == BACKEND_ERR_STATE);
         ipc_conn_close(&c);
     }
-    stop_helper(hp);
+    stop_helper(&hp);
 }
 
-/* ---- a flooding backend, run inside a forked helper (HelperConfig.create) ---- */
+/* ---- a flooding backend, run by helper_serve on a thread of this process
+ * (HelperConfig.create); the helper's connection stays on that thread ---- */
 
-#include <sys/socket.h>
 #include "capture/backend.h"
 #include "capture/fake/fake_backend.h"
 #include "helper/helper.h"
@@ -437,7 +475,7 @@ static void fl_destroy(Backend *b) { free(b); }
 
 static const BackendOps flood_ops = { "flood", fl_launch, fl_attach, fl_ok, fl_ok, fl_rate, fl_stop, fl_poll, fl_destroy };
 
-static int g_creates; /* in the helper child: which capture this is */
+static int g_creates; /* in the helper thread: which capture this is */
 static int g_flood_fail;
 
 static Backend *create_flood(BackendStatus *st)
@@ -452,44 +490,53 @@ static Backend *create_flood(BackendStatus *st)
     return backend_create_fake(st); /* the second capture is the ordinary one */
 }
 
-static bool belongs_any(uint32_t pid, uint32_t uid) { (void)uid; return pid == FAKE_PID_TARGET; }
+static bool belongs_any(uint32_t pid, const OsUser *user) { (void)user; return pid == FAKE_PID_TARGET; }
 
-static pid_t start_inprocess_helper(const char *sock, bool fail)
+static OsUser       g_user;
+static HelperConfig g_cfg;
+static int          g_serve_status;
+
+static void *serve_thread(void *arg)
 {
-    unlink(sock);
-    pid_t p = fork();
-    if (p == 0) {
-        HelperConfig cfg;
-        memset(&cfg, 0, sizeof cfg);
-        cfg.socket_path = sock;
-        cfg.uid = (uint32_t)getuid();
-        cfg.gid = (uint32_t)getgid();
-        cfg.queue_bytes = IPC_QUEUE_MIN;
-        cfg.once = true;
-        cfg.create = create_flood;
-        cfg.belongs = belongs_any;
-        g_flood_fail = fail;
-        _exit(helper_serve(&cfg));
-    }
-    return p;
+    (void)arg;
+    g_serve_status = helper_serve(&g_cfg);
+    return NULL;
+}
+
+static bool start_inprocess_helper(OsThread *t, const char *sock, bool fail)
+{
+    clear_endpoint(sock);
+    memset(&g_cfg, 0, sizeof g_cfg);
+    if (os_user_current(&g_user) != OS_OK) return false;
+    g_cfg.endpoint = sock;
+    g_cfg.user = &g_user;
+    g_cfg.queue_bytes = IPC_QUEUE_MIN;
+    g_cfg.once = true;
+    g_cfg.create = create_flood;
+    g_cfg.belongs = belongs_any;
+    g_creates = 0;
+    g_flood_fail = fail;
+    g_serve_status = -1;
+    return os_thread_start(t, serve_thread, NULL);
 }
 
 /* Back-pressure and a failing backend. The client reads nothing while the
  * backend floods 12,000 samples (672 KB) into a queue of about 257 KB. */
 static void flood_run(const char *sock, bool fail)
 {
-    pid_t hp = start_inprocess_helper(sock, fail);
+    OsThread ht;
+    bool started = start_inprocess_helper(&ht, sock, fail);
+    CHECK(started);
+    if (!started) return;
     IpcConn c;
     CHECK(connect_to(&c, sock));
-    int small = 4096;
-    setsockopt(c.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small); /* helps on Linux */
     const RecordHeader *r;
     CHECK(ipc_conn_recv(&c, 3000, &r) == IPC_REC_OK && r->type == PROTO_HELLO);
     CHECK(send_hello(&c, PROTOCOL_VERSION));
     Rec ev = {0};
     ProtoReply rep;
     CHECK(launch(&c, &ev, 1, 1000, 0, &rep) == BACKEND_OK);
-    usleep(600000);
+    os_sleep_ms(600);
     CHECK(read_until_stopped(&c, &ev) && ev.len);
 
     uint64_t delivered = 0, dropped = 0;
@@ -546,31 +593,53 @@ static void flood_run(const char *sock, bool fail)
     CHECK(count_type(&ev, EVENT_LOST) == 1); /* only the backend's own */
     free(ev.data);
     ipc_conn_close(&c);
-    int status;
-    waitpid(hp, &status, 0);
+    os_thread_join(&ht); /* --once: it returns after this client */
+    CHECK(g_serve_status == 0);
 }
 
 static void test_backpressure(const char *sock) { flood_run(sock, false); }
 static void test_backend_failure(const char *sock) { flood_run(sock, true); }
 
-/* A second helper on a live socket path must fail, not take it over. */
+/* A second helper on a live endpoint must fail, not take it over. */
 static void second_must_fail(const char *sock, const char *extra)
 {
-    pid_t b = start_helper(sock, extra, NULL);
-    int status = 0;
-    CHECK(waitpid(b, &status, 0) == b);
-    CHECK(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+    OsProc b = start_helper(sock, extra, NULL);
+    int code = 0;
+    CHECK(os_proc_wait(&b, 10000, &code) == OS_PROC_EXITED && code != 0);
+    stop_helper(&b); /* if it is still running: it must not stay */
 }
 
-/* A second helper on a live path must fail and leave the first serving, both
- * while the first is busy with a GUI (its backlog is full) and while a --once
- * helper waits for its GUI. */
+/* Wait (up to 5 s) until the helper has made its endpoint. POSIX: the socket
+ * file. Windows: WaitNamedPipeW, which sees a listening instance without
+ * connecting to it (a connect would be the --once helper's one client); it
+ * fails at once while no instance of the name exists. */
+static void wait_endpoint(const char *sock)
+{
+#ifdef _WIN32
+    wchar_t name[IPC_ENDPOINT_MAX];
+    if (!MultiByteToWideChar(CP_UTF8, 0, sock, -1, name, (int)(sizeof name / sizeof name[0]))) {
+        failures++;
+        return;
+    }
+    bool up = false;
+    for (int i = 0; i < 500 && !up; i++) {
+        up = WaitNamedPipeW(name, 1) != 0;
+        if (!up) os_sleep_ms(10);
+    }
+    CHECK(up);
+#else
+    for (int i = 0; i < 500 && access(sock, F_OK) != 0; i++) os_sleep_ms(10);
+#endif
+}
+
+/* A second helper on a live endpoint must fail and leave the first serving,
+ * both while the first is busy with a GUI (its backlog is full; on Windows
+ * its one pipe instance is taken) and while a --once helper waits for its
+ * GUI. */
 static void test_second_helper(const char *sock)
 {
-    char lock[160];
-    snprintf(lock, sizeof lock, "%s.lock", sock);
-    unlink(sock);
-    pid_t a = start_helper(sock, NULL, NULL);
+    clear_endpoint(sock);
+    OsProc a = start_helper(sock, NULL, NULL);
     IpcConn busy, c;
     CHECK(open_session(&busy, sock)); /* the first helper now serves this GUI */
     second_must_fail(sock, NULL);
@@ -580,32 +649,40 @@ static void test_second_helper(const char *sock)
     ipc_conn_close(&busy);
     CHECK(open_session(&c, sock));
     ipc_conn_close(&c);
-    stop_helper(a);
+    stop_helper(&a);
 
-    unlink(sock);
+    clear_endpoint(sock);
     a = start_helper(sock, "--once", NULL);
-    for (int i = 0; i < 500 && access(sock, F_OK) != 0; i++) usleep(10000);
+    wait_endpoint(sock);
     second_must_fail(sock, NULL);
     second_must_fail(sock, "--once");
     CHECK(open_session(&c, sock)); /* the waiting --once helper is still there */
     CHECK(simple_cmd(&c, NULL, CMD_PAUSE, 1, &rep) == BACKEND_ERR_STATE);
     ipc_conn_close(&c);
-    int status;
-    CHECK(waitpid(a, &status, 0) == a && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    unlink(sock);
-    unlink(lock);
+    int code = -1;
+    CHECK(os_proc_wait(&a, 10000, &code) == OS_PROC_EXITED && code == 0);
+    stop_helper(&a); /* if it is still running */
 }
 
 int test_helper(void)
 {
     char sock[128];
+#ifdef _WIN32
+    snprintf(sock, sizeof sock, "\\\\.\\pipe\\prof_test_helper_%llu", (unsigned long long)os_mono_ns());
+#else
     snprintf(sock, sizeof sock, "/tmp/prof_test_%d.sock", (int)getpid());
     signal(SIGPIPE, SIG_IGN);
+#endif
     test_session(sock);
     test_malformed(sock);
     test_backpressure(sock);
     test_backend_failure(sock);
     test_second_helper(sock);
+#ifndef _WIN32
+    char lock[160];
+    snprintf(lock, sizeof lock, "%s.lock", sock);
     unlink(sock);
+    unlink(lock);
+#endif
     return failures;
 }

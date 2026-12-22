@@ -3,7 +3,7 @@
 
 /* Shared by the wait table and the flame chart (aggregate_time.c): maps a
  * sample's stack to a node of a private top-down tree, with the link-register
- * splice (agg_splice, plan 5.4.1), stub folding, inlined expansion, system
+ * splice (agg_splice, docs/research/leaf-unwind.md), stub folding, inlined expansion, system
  * hiding or collapsing and the module and name filters, the same way
  * aggregate_tree.c does for AggProfile. Private to src/session. */
 #include "session/agg_table.h"
@@ -65,7 +65,7 @@ typedef struct {
 } AggRate;
 uint64_t agg_rate_period(AggRate *r, const Session *s, const SessionSnapshot *upto, uint64_t time_ns);
 
-/* Wait samples in the query (overlap rule, plan 4.7), from *next up to upto:
+/* Wait samples in the query (overlap rule, aggregate_time.c), from *next up to upto:
  * fn gets each with its weight (the overlap; 0 for an unknown-duration wait).
  * fn returns 1 to go on, <0 to stop with AGG_NO_SPACE. *next is set to where the
  * next fold starts. */

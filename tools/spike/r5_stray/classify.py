@@ -1,4 +1,4 @@
-# R5 probe (throwaway): classify every wait sample of a .kdraw by what preceded its PERF_LZ_WAITSAMPLE.
+# Stray-wait probe (throwaway, docs/research/stray-wait-stacks.md): classify every wait sample of a .kdraw by what preceded its PERF_LZ_WAITSAMPLE.
 # usage: classify.py file.kdraw
 import sys,struct,collections
 d=open(sys.argv[1],'rb').read()

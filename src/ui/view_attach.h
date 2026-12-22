@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* The attach picker's channel to the app (plan 4.9: views do not hold the
+/* The attach picker's channel to the app (views do not hold the
  * helper connection). The app configures it once, sets each frame whether
  * attaching is possible, and takes the user's choice after the frame. */
 

@@ -1,16 +1,18 @@
 /* Ingest (src/session/ingest.c): the fake backend's stream into the store,
  * checked for counts, node sharing, interval totals and waker attribution;
  * and a reader thread working during ingest (run under ThreadSanitizer). */
-#include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "base/os_thread.h"
 #include "capture/backend.h"
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
 #include "session/ingest.h"
+
+/* The fake backend only checks that LaunchSpec.user is set. */
+static const OsUser zero_user;
 
 #define CHECK(cond) \
     do { if (!(cond)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -34,7 +36,7 @@ static SymModule ing_add_module(Symbols *s, const SymModuleDesc *d)
             return i + 1u;
     if (f->count >= 32)
         return 0;
-    strcpy(f->keys[f->count], key);
+    snprintf(f->keys[f->count], sizeof f->keys[f->count], "%s", key);
     return ++f->count;
 }
 
@@ -74,8 +76,8 @@ static Backend *start_fake(void)
         return NULL;
     static const char *argv[] = { "/fake/bin/target", NULL };
     static const char *envp[] = { NULL };
-    CaptureConfig cfg = { 1000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN };
-    LaunchSpec ls = { "/fake/bin/target", argv, envp, "/", 501, 20 };
+    CaptureConfig cfg = { 1000, CAPTURE_WAIT_STACKS | CAPTURE_FOLLOW_CHILDREN, NULL };
+    LaunchSpec ls = { "/fake/bin/target", argv, envp, "/", &zero_user };
     uint32_t pid = 0;
     if (b->ops->launch(b, &cfg, &ls, &pid) != BACKEND_OK) {
         b->ops->destroy(b);
@@ -104,7 +106,7 @@ static bool pump(Session *s, Backend *b, unsigned publish_every, bool yield)
                 session_publish(s);
                 since = 0;
                 if (yield)
-                    sched_yield();
+                    os_yield();
             }
         }
         session_publish(s);
@@ -389,7 +391,7 @@ static void *reader_main(void *arg)
             (void)atomic_load_acquire_u64(&session_module(s, m)->unload_ns);
         if (last)
             break;
-        sched_yield();
+        os_yield();
     }
     r->failures = failures;
     return NULL;
@@ -404,12 +406,12 @@ static int test_reader_during_ingest(void)
     if (!b)
         return failures + 1;
     Reader r = { &f->s, 0, 0, 0, 0 };
-    pthread_t th;
-    CHECK(pthread_create(&th, NULL, reader_main, &r) == 0);
+    OsThread th;
+    CHECK(os_thread_start(&th, reader_main, &r));
     CHECK(pump(&f->s, b, 3, true));
     b->ops->destroy(b);
     atomic_store_release_u32(&r.stop, 1u);
-    pthread_join(th, NULL);
+    os_thread_join(&th);
     CHECK(r.failures == 0);
     CHECK(r.rounds > 0 && r.samples_seen > 0);
     CHECK(seg_count(&f->s.cpu_samples) == 190);

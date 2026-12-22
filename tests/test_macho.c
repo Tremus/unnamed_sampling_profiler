@@ -1,4 +1,4 @@
-/* Mach-O reader (T3a). Compares against Apple's nm and dyld_info on
+/* Mach-O reader. Compares against Apple's nm and dyld_info on
  * build/spike_target and a stripped copy, then feeds truncated and damaged
  * copies to the parser (run under AddressSanitizer to catch overreads).
  * Needs build/spike_target next to the test binary; skips with a message

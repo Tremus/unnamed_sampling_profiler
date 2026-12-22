@@ -1,4 +1,4 @@
-# R3: dyld shared cache, address to symbol, local symbols
+# dyld shared cache, address to symbol, local symbols
 
 Probe: `tools/spike/dsc_spike.c` (plain C, `cc -O1 -o /tmp/dsc_spike tools/spike/dsc_spike.c`, no root).
 Machine: macOS 27.0.1 (26A434), arm64e cache, uuid `c284a291b68b3d0da1a03f866f87efdc`.
@@ -13,14 +13,13 @@ Machine: macOS 27.0.1 (26A434), arm64e cache, uuid `c284a291b68b3d0da1a03f866f87
 - Local symbols: on this cache there is no local-symbols file. `symbolFileUUID` is null, `localSymbolsOffset/Size`
   are 0 in all 79 headers, and 3548 of 4088 images carry their locals in their own symtab (15,999,143
   symbols). The old `.symbols` path is still in dyld's code and must stay supported.
-- **Premise of plan §5.4.6 did not hold; the plan is corrected.** `libsystem_m` has `nlocal 0`; 25 of its 343 function
+- **The expected local-symbols file does not exist, and does not hold the missing names.** `libsystem_m` has `nlocal 0`; 25 of its 343 function
   starts have no name anywhere. The two hot ones (`libsystem_m+0xfe4` and `+0x10fc` on 26A434) are the sin and cos
   polynomial kernels that `sin`/`cos` reach by a plain branch: no prologue, they end with the caller's epilogue. They have a
   function start and no symbol. `dyld_info` labels them `_tanl+548` / `_tanl+828` (preceding symbol + offset), which
-  mislabels sine code as tanl. **Never name by preceding symbol + offset.** Names are `module+0x<function start offset>`
-  (plan 4.8, T0e). `atos -p <own pid>` works here and prints `(in libsystem_m.dylib) + 0`: the system symbolicator has no
+  mislabels sine code as tanl. **Never name by preceding symbol + offset.** Names are `module+0x<function start offset>`. `atos -p <own pid>` works here and prints `(in libsystem_m.dylib) + 0`: the system symbolicator has no
   name either. The probe names a local-only symbol in `libsystem_c` instead (`0x180715f74 ___findenv_locked`, N_SECT, not
-  N_EXT, agrees with `dyld_info -function_starts`). Test case for T3e (no-duplicate-frame check): these kernels have no
+  N_EXT, agrees with `dyld_info -function_starts`). Test case for the leaf-caller splice (`leaf-unwind.md`, no-duplicate-frame check): these kernels have no
   prologue and run in sin's frame, so a link-register splice there would add `burn_sin` twice.
 
 ## 2. Facts for the implementer
@@ -33,7 +32,7 @@ Offsets below were computed with `offsetof` on that header and spot-checked on t
 `MACOSX_MRM_DYLD_SHARED_CACHE_DIR`, `DYLD_SHARED_CACHE_DIR` env override, or a libignition cryptex fd. File name is
 `dyld_shared_cache_<arch>` (arch from `uname -m`: `arm64e` on Apple silicon; `x86_64`/`x86_64h` on Intel, same dir
 on older systems, `/System/Library/dyld/` before cryptexes; absent on this OS). Do not use `uname -m` to pick the file, and do not
-use `dyld_all_image_infos` via `task_info` (needs a task port, which plan 5.4.4 says we may not have). Take UUID and base
+use `dyld_all_image_infos` via `task_info` (needs a task port, which we do not have for a process that refuses debuggers). Take UUID and base
 from the SHARED_CACHE module event (MODULE_SHARED_CACHE, `SymModuleDesc` UUID; the event path when present). Pick the file
 by matching the header `uuid` (+0x58) across candidate dirs (cryptex OS dir, `/System/Library/dyld`, DriverKit) and refuse
 any file with another UUID. (The probe `-uuid` mode used `task_info` on itself only to confirm: running uuid equals header
@@ -64,7 +63,7 @@ file is 1.67 GB. Extra files `.atlas` (2.7 MB, an embedded process atlas) and `.
 **Outside any image (stubs).** `imagesText` covers image `__TEXT` only. 37 whole executable mappings (80-480 KB, the
 second mapping of each even-numbered subcache, plus the main file's 720 KB at `0x180000000`) hold no image, likely
 shared-stub islands; each code subcache also has 0.3-2 MB outside any image (subcache `.75`: 33 MB). What lives there is
-not decoded (unverified). T3d returns for such an address at least `<cache name>+0x<offset>`, never a crash or null
+not decoded (unverified). The reader returns for such an address at least `<cache name>+0x<offset>`, never a crash or null
 deref. Decoding cache stubs (branch islands to the real target) is unverified and not required.
 
 **Images.** `dyld_cache_image_info` {address u64, modTime u64, inode u64, pathFileOffset u32, pad} = 32 bytes at
@@ -72,7 +71,7 @@ deref. Decoding cache stubs (branch islands to the real target) is unverified an
 textSegmentSize u32, pathOffset u32} = 32 bytes at `imagesTextOffset` (4088, sorted by address on this cache,
 binary-search it; give it a sort-check at load). That gives the image for any `__TEXT` address with its UUID, with no header read.
 `address` of an image is its `mach_header_64`; read `LC_ID_DYLIB` (`dylib_command` name offset, usually 24) from there.
-For `resolve_import`: the install name equals the `imagesText` path for 4087 images (no header read needed); `/usr/lib/dyld` has no `LC_ID_DYLIB`, so T3d must handle a missing install name; file type
+For `resolve_import`: the install name equals the `imagesText` path for 4087 images (no header read needed); `/usr/lib/dyld` has no `LC_ID_DYLIB`, so the reader must handle a missing install name; file type
 is `mach_header_64.filetype` at the image address (4087 dylibs plus dyld); every image has `LC_DYLD_EXPORTS_TRIE`; 360
 `LC_REEXPORT_DYLIB` commands exist (follow them). None of the 4088 images has `LC_DYLD_INFO`, `LC_DYLD_INFO_ONLY` or
 `LC_DYLD_CHAINED_FIXUPS`, so `resolve_import` takes imports from the undefined symbols of the image's own symbol table
@@ -122,8 +121,8 @@ To check on another machine/OS: `ls <dir>/*.symbols`; `/tmp/dsc_spike -all` (cou
 2. mmap each subcache listed (`PROT_READ`, `MAP_PRIVATE`; or `MAP_SHARED`) and the optional `.symbols`; for old single-file caches the local symbols info is in the main file at `localSymbolsOffset` (`localSymbolsSize != 0`); tolerate missing
    optional files. Do not read; do not hold file descriptors after mmap.
 3. Build a sorted mapping table (101 entries) and use the sorted imagesText array. Register the whole region once
-   (`0x180000000` + `sharedRegionSize`, with slide) and answer lookups with the image inside it, as T0e notes.
+   (`0x180000000` + `sharedRegionSize`, with slide) and answer lookups with the image inside it (`SYM_DESC_SHARED_CACHE` in `symbols.h`).
 4. Per image lazily: parse the header once, cache `{symtab, strtab, function-starts, local entry}` and a sorted array of
    (unslid address, name pointer) built on first lookup (about 1300 to 2300 symbols per hot library; up to 16 M for all).
 5. Treat missing names as normal: report `module+0xoff` from function starts, and show "no names in this cache" in the
-   symbol-settings panel for images like `libsystem_m`. Plan §5.4.6 and §4.8 are updated to match.
+   symbol-settings panel for images like `libsystem_m`.

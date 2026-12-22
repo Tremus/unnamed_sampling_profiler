@@ -8,7 +8,7 @@
 
 /* Display text for an aggregate function key, shared by the views that list
  * functions. Never blocks: a module that is not read yet, or an address no
- * function covers, gives "module+0x1234" (plan 3.5). Process keys give
+ * function covers, gives "module+0x1234". Process keys give
  * "name (pid N)". The text is cut to fit cap and NUL ended. */
 void view_func_name(const ViewCtx *vc, const AggFuncKey *key, char *buf, size_t cap);
 
