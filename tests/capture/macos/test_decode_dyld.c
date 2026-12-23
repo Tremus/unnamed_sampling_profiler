@@ -1,7 +1,7 @@
 /* Tests of the module events: hand-built dyld kd_buf sequences through
  * the decoder, and decode_dyld.c's fork and at-attach paths. The recorded
  * traces are checked in tests/test_module_events.c. Kept in
- * src/capture/macos/ because it builds kd_bufs. */
+ * tests/capture/macos/ because it builds kd_bufs. */
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>

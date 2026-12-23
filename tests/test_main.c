@@ -40,7 +40,7 @@ int test_filter(void);          /* test_filter.c */
 int test_sym_paths(void);       /* test_sym_paths.c */
 int test_selftest(void);        /* test_selftest.c */
 int test_transport(void);       /* test_transport.c */
-int test_etw_decode(void);      /* src/capture/windows/decode_test.c */
+int test_etw_decode(void);      /* tests/capture/windows/test_decode.c */
 
 int test_helper(void);          /* test_helper.c */
 int test_prof_dump(void);       /* test_prof_dump.c */
@@ -54,9 +54,9 @@ int test_pdb(void);             /* test_pdb.c */
 #ifdef _WIN32
 int test_sym_fixture(void);    /* test_sym_fixture.c */
 int test_fmt_pe(void);          /* test_fmt_pe.c */
-int test_windows_proc(void);    /* src/capture/windows/win_proc_test.c */
-int test_etw_session(void);     /* src/capture/windows/etw_session_test.c */
-int test_windows_backend(void); /* src/capture/windows/windows_backend_test.c */
+int test_windows_proc(void);    /* tests/capture/windows/test_win_proc.c */
+int test_etw_session(void);     /* tests/capture/windows/test_etw_session.c */
+int test_windows_backend(void); /* tests/capture/windows/test_windows_backend.c */
 #endif
 
 #ifdef __APPLE__
@@ -67,13 +67,13 @@ int test_shared_cache(void);    /* test_shared_cache.c */
 int test_resolver(void);        /* test_resolver.c */
 int test_unwind(void);          /* test_unwind.c */
 int test_symcheck(void);        /* test_symcheck.c */
-int test_macos_capture(void);   /* src/capture/macos/macos_test.c */
-int test_macos_decode(void);    /* src/capture/macos/decode_test.c */
-int test_macos_dyld(void);      /* src/capture/macos/decode_dyld_test.c */
+int test_macos_capture(void);   /* tests/capture/macos/test_macos_backend.c */
+int test_macos_decode(void);    /* tests/capture/macos/test_decode.c */
+int test_macos_dyld(void);      /* tests/capture/macos/test_decode_dyld.c */
 int test_module_events(void);   /* test_module_events.c */
-int test_macos_images(void);    /* src/capture/macos/mac_images_test.c */
-int test_macos_launch(void);    /* src/capture/macos/launch_test.c */
-int test_macos_proc_info(void); /* src/capture/macos/proc_info_test.c */
+int test_macos_images(void);    /* tests/capture/macos/test_mac_images.c */
+int test_macos_launch(void);    /* tests/capture/macos/test_launch.c */
+int test_macos_proc_info(void); /* tests/capture/macos/test_proc_info.c */
 #endif
 
 static int g_failures;

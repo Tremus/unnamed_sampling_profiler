@@ -1,7 +1,7 @@
 /* Launching held and as the user, releasing, attaching and the exit
  * watch, unprivileged: the real process layer (mac_proc.c) launches as the
  * test's own user, the backend runs over a fake system layer with no kernel
- * tracing. Lives here, not in tests/, because it names the kdebug system
+ * tracing. Lives in tests/capture/macos/ because it names the kdebug system
  * layer; tests/test_main.c calls test_macos_launch() (APPLE builds). */
 #define _DARWIN_C_SOURCE 1
 #include <errno.h>

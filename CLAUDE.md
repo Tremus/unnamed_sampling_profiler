@@ -30,7 +30,8 @@ Binaries land in `build/`: `profiler` (GUI), `profiler-helper` (root or elevated
 - `src/session/` session data and aggregation
 - `src/symbols/` symbolication
 - `src/ui/` the GUI (entry point `main.c`) and its views, on CUI
-- `tests/` `prof_tests`, run by ctest
+- `tests/` `prof_tests`, run by ctest; `tests/capture/<os>/` holds the tests that name a backend's
+  platform types
 - `tools/spike/` the throwaway kperf and ETW spikes and probes
 - `modules/CUI/` UI library submodule
 
@@ -39,8 +40,8 @@ Binaries land in `build/`: `profiler` (GUI), `profiler-helper` (root or elevated
 - C99, no C++. Match the style of the surrounding code.
 - Session data (samples, frames, events, aggregates) lives in reserve/commit arenas, never in
   malloc/realloc-grown arrays.
-- No platform types above the backend: nothing outside `src/capture/<os>/` includes or mentions
-  kperf, kdebug, ETW or perf types.
+- No platform types above the backend: nothing outside `src/capture/<os>/` and its tests in
+  `tests/capture/<os>/` includes or mentions kperf, kdebug, ETW or perf types.
 - Never edit `modules/CUI`. If CUI lacks something, report it.
 - Root is needed only by the helper; the GUI runs unprivileged. The target program is never modified.
 - If a change alters behaviour described in a header comment or a `docs/research/` report, update that

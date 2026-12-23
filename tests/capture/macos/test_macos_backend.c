@@ -1,5 +1,5 @@
 /* Unprivileged tests of the macOS backend's session logic and state machine
- * over a fake system layer. Lives here, not in tests/, because it names
+ * over a fake system layer. Lives in tests/capture/macos/ because it names
  * kperf and kdebug calls; tests/test_main.c calls test_macos_capture(). */
 #include <errno.h>
 #include <stdbool.h>

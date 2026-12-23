@@ -1,7 +1,7 @@
 /* Tests of the kd_buf decoder: hand-built kd_buf sequences, and the two
  * raw recordings (build/trace_1k.kdraw, build/trace_10k.kdraw)
  * decoded and compared with the spike's report saved beside each. Kept in
- * src/capture/macos/ because it builds kd_bufs. */
+ * tests/capture/macos/ because it builds kd_bufs. */
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,6 +1,6 @@
 /* Launch held and released, discard, attach open and belongs on Windows,
  * unelevated: the real win_proc.c with this test process as the launch parent
- * (the GUI's place). Lives here, not in tests/, because it uses windows.h;
+ * (the GUI's place). Lives in tests/capture/windows/ because it uses windows.h;
  * tests/test_main.c calls test_windows_proc() (_WIN32 builds). The elevated
  * path (the helper as creator) is checked by hand. */
 #include <stdio.h>

@@ -2,7 +2,7 @@
  * A replay of build/etw_1k.raw through the whole backend (when present); a
  * real launch of cmd.exe held and released with this process as the GUI,
  * ended through the exit-watch path; refusals; an attach to this process.
- * Lives here, not in tests/, because it names ETW types; tests/test_main.c
+ * Lives in tests/capture/windows/ because it names ETW types; tests/test_main.c
  * calls test_windows_backend(). The elevated path is checked by hand. */
 #include <stdbool.h>
 #include <stdio.h>
@@ -339,7 +339,7 @@ static uint8_t *load_file(const char *path, size_t *len)
 /* ------------------------------------------------------------ tests */
 
 #define R1K_PID     3892u
-#define R1K_SAMPLES 2683u /* the spike analyser's count (decode_test.c) */
+#define R1K_SAMPLES 2683u /* the spike analyser's count (tests/capture/windows/test_decode.c) */
 
 /* build/etw_1k.raw through the whole backend as a launch: stream order, the
  * samples the decoder test gets, the control records, the stop and teardown. */

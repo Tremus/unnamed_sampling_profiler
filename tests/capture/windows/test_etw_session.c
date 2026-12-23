@@ -1,5 +1,5 @@
 /* Unelevated tests of the Windows backend's session layer over a fake
- * EtwSys. Lives here, not in tests/, because it names ETW calls;
+ * EtwSys. Lives in tests/capture/windows/ because it names ETW calls;
  * tests/test_main.c calls test_etw_session(). */
 #include <stdbool.h>
 #include <stdio.h>

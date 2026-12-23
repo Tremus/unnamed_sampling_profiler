@@ -74,10 +74,10 @@ but not shown. One per run at most; this is what remains of the "one or two per 
    a different incoming thread (the existing switch handling already sees these for known target threads); in
    `on_lz_wait`, if `lz_valid && !out_since_lz && same lost-record epoch`, ignore the record (no slot, no
    `lz_time/lz_wait` update, count in a new `stats.lz_spurious`); else accept and clear the flag. A thread with no prior
-   LZ is accepted. About 20 lines plus a `decode_test.c` check: counts 582 and 674, spurious 1 and 19 on the two traces.
+   LZ is accepted. About 20 lines plus a `tests/capture/macos/test_decode.c` check: counts 582 and 674, spurious 1 and 19 on the two traces.
 2. Keep the stale-wait samples out of everything downstream (waits view, `waited ms`): nothing else to change.
 3. UI: no label needed; the waits view must not special-case compute-code waits. The residual real wait (page fault
    or lock) is a genuine wait and shows as one.
 
 Built as described: `on_lz_wait` in `decode.c`, counted in `DecodeStats.lz_spurious`, pinned by `test_lz_duplicate`
-in `decode_test.c`.
+in `tests/capture/macos/test_decode.c`.

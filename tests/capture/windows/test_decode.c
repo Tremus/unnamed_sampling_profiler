@@ -2,7 +2,7 @@
  * reader and writer: hand-built records, and the ETW recordings
  * build/etw_1k.raw (compared with tools/spike/etw_report.c's output for it),
  * etw_10k.raw and etw_ctrlc.raw (the target's exit) replayed. Kept in
- * src/capture/windows/ because it builds ETW records; plain C, so it runs on
+ * tests/capture/windows/ because it builds ETW records; plain C, so it runs on
  * every platform (a recording is skipped where it is absent). */
 #include <stdbool.h>
 #include <stdio.h>

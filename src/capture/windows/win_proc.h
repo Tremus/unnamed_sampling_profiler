@@ -13,7 +13,7 @@
  * it, opening a process to attach to, and the belongs checks. No ETW here.
  * Plain C types: handles are HANDLE values in intptr_t, 0 for none. Not an
  * ops table: everything here runs unelevated on the test's own processes, so
- * the tests call it for real (win_proc_test.c).
+ * the tests call it for real (tests/capture/windows/test_win_proc.c).
  *
  * Launch, held (measured with tools/spike/launch_probe.c):
  *  1. The GUI's process (os_user_process(spec->user), opened at connect with
