@@ -24,7 +24,7 @@
  * goes to the nearest shown caller (the process level at worst) and totals are
  * unchanged. With QUERY_COLLAPSE_SYSTEM only the outermost system frame of each
  * run of system frames gets a level. A node's tree level depends only on its
- * ancestors, so the per-node cache stays valid; NodeInfo.sys remembers whether
+ * ancestors, so the per-node cache stays valid; AtreeNodeInfo.sys remembers whether
  * the node's last frame was a system one, for the run test of its children.
  * The module filter and the name search are applied to whole samples; the
  * module filter looks at every frame of the real stack, the name search only
@@ -36,9 +36,9 @@
 #include "session/session.h"
 
 #define KEYS_MAX      16u
-#define NODE_KNOWN    0x1u  /* NodeInfo.bits: filter bits computed */
-#define NODE_MOD_HIT  0x2u  /* a frame at or outside this node is in the module filter */
-#define NODE_NAME_HIT 0x4u  /* ... matches the name search */
+#define NODE_KNOWN    0x01u  /* AtreeNodeInfo.bits: filter bits computed */
+#define NODE_MOD_HIT  0x02u  /* a frame at or outside this node is in the module filter */
+#define NODE_NAME_HIT 0x04u  /* ... matches the name search */
 #define CHAIN_MAX     65540u
 
 /* ------------------------------------------------------------- the index */
@@ -59,13 +59,13 @@ typedef struct {
     uint32_t tree;         /* result tree node of this session node, SESSION_NONE */
     uint32_t bits;
     uint32_t sys;          /* the node's last frame is a system frame (hide/collapse) */
-} NodeInfo;
+} AtreeNodeInfo;
 
 typedef struct {
     TreeSet   td, inv;
     Table     ftab;        /* AggFuncKey -> function */
     Table     etab;        /* (caller, callee) -> edge */
-    NodeInfo *ninfo;       /* per session node */
+    AtreeNodeInfo *ninfo;       /* per session node */
     uint32_t  ncap;
     uint32_t  stamp;       /* once-per-chain marks in AggFunction/AggEdge.reserved;
                               on wrap every mark is cleared (push_delta) */
@@ -91,7 +91,7 @@ typedef struct {
     bool                 filtered; /* module filter or search */
 } Ctx;
 
-static bool func_eq(const void *ctx, uint32_t idx, const void *key)
+static bool atree_func_eq(const void *ctx, uint32_t idx, const void *key)
 {
     const AggProfile *p = ctx;
     return memcmp(&((const AggFunction *)seg_at(&p->functions, idx))->key, key, sizeof(AggFuncKey)) == 0;
@@ -105,7 +105,7 @@ static bool edge_eq(const void *ctx, uint32_t idx, const void *key)
     return e->caller == k[0] && e->callee == k[1];
 }
 
-static bool child_eq(const void *ctx, uint32_t idx, const void *key)
+static bool atree_child_eq(const void *ctx, uint32_t idx, const void *key)
 {
     const SegArray *tree = ctx;
     const AggTreeNode *n = seg_at(tree, idx);
@@ -118,11 +118,11 @@ static uint64_t pair_hash(uint32_t a, uint32_t b)
     return mix64(((uint64_t)a << 32) | b);
 }
 
-static uint32_t func_get(Ctx *c, const AggFuncKey *key)
+static uint32_t atree_func_get(Ctx *c, const AggFuncKey *key)
 {
     AggProfile *p = c->p;
     uint64_t h = hash_bytes(key, sizeof *key);
-    uint32_t f = table_find(&c->x->ftab, h, func_eq, p, key);
+    uint32_t f = table_find(&c->x->ftab, h, atree_func_eq, p, key);
     if (f != SESSION_NONE)
         return f;
     AggFunction *fn = seg_push(&p->functions, &p->h.arena);
@@ -159,7 +159,7 @@ static uint32_t child_get(Ctx *c, TreeSet *t, uint32_t parent, uint32_t func)
     Arena *a = &c->p->h.arena;
     uint32_t k[2] = { parent, func };
     uint64_t h = pair_hash(parent, func);
-    uint32_t n = table_find(&t->tab, h, child_eq, t->tree, k);
+    uint32_t n = table_find(&t->tab, h, atree_child_eq, t->tree, k);
     if (n != SESSION_NONE)
         return n;
     AggTreeNode *par = seg_at(t->tree, parent);
@@ -183,7 +183,7 @@ static uint32_t child_get(Ctx *c, TreeSet *t, uint32_t parent, uint32_t func)
 /* ----------------------------------------------------------- resolution */
 
 /* Keys of a spliced link register (a return address), outermost first. */
-static uint32_t lr_keys(Ctx *c, const AggFrameRef *lr, AggFuncKey *out)
+static uint32_t atree_lr_keys(Ctx *c, const AggFrameRef *lr, AggFuncKey *out)
 {
     memset(out, 0, KEYS_MAX * sizeof *out);
     uint32_t k = 0;
@@ -199,7 +199,7 @@ static uint32_t lr_keys(Ctx *c, const AggFrameRef *lr, AggFuncKey *out)
 }
 
 /* Keys of one session node, outermost first. */
-static uint32_t node_keys(Ctx *c, uint32_t snode, uint64_t time_ns, bool stub_ok, AggFuncKey *out)
+static uint32_t atree_node_keys(Ctx *c, uint32_t snode, uint64_t time_ns, bool stub_ok, AggFuncKey *out)
 {
     const SessionNode *n = session_node(c->s, snode);
     memset(out, 0, sizeof *out);
@@ -245,7 +245,7 @@ static bool in_sorted(const uint32_t *v, uint32_t n, uint32_t x)
     return lo < n && v[lo] == x;
 }
 
-static bool key_is_system(const Ctx *c, const AggFuncKey *k)
+static bool atree_key_is_system(const Ctx *c, const AggFuncKey *k)
 {
     return k->module && c->r->is_system &&
            !(k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED | AGG_FUNC_NO_MODULE)) &&
@@ -254,15 +254,15 @@ static bool key_is_system(const Ctx *c, const AggFuncKey *k)
 
 /* Whether the tree shows this key; *prev_sys is whether the previous key (the
  * one outside it) was a system frame, and becomes this key's. */
-static bool key_shown(const Ctx *c, const AggFuncKey *k, bool *prev_sys)
+static bool atree_key_shown(const Ctx *c, const AggFuncKey *k, bool *prev_sys)
 {
-    bool sys = (c->hide || c->collapse) && key_is_system(c, k);
+    bool sys = (c->hide || c->collapse) && atree_key_is_system(c, k);
     bool shown = !(sys && (c->hide || *prev_sys));
     *prev_sys = sys;
     return shown;
 }
 
-static uint32_t key_bits(Ctx *c, const AggFuncKey *k, bool shown)
+static uint32_t atree_key_bits(Ctx *c, const AggFuncKey *k, bool shown)
 {
     const SessionQuery *q = &c->p->h.query;
     uint32_t b = 0;
@@ -277,7 +277,7 @@ static uint32_t key_bits(Ctx *c, const AggFuncKey *k, bool shown)
     return b;
 }
 
-static bool ensure_ninfo(Ctx *c)
+static bool atree_ensure_ninfo(Ctx *c)
 {
     Index *x = c->x;
     uint32_t need = c->upto->nodes;
@@ -286,7 +286,7 @@ static bool ensure_ninfo(Ctx *c)
     uint32_t cap = x->ncap ? x->ncap : 4096u;
     while (cap < need)
         cap *= 2u;
-    NodeInfo *ni = arena_push(&c->p->h.arena, (size_t)cap * sizeof *ni);
+    AtreeNodeInfo *ni = arena_push(&c->p->h.arena, (size_t)cap * sizeof *ni);
     if (!ni)
         return false;
     if (x->ncap)
@@ -303,7 +303,7 @@ static bool ensure_ninfo(Ctx *c)
 
 /* Filter bits of a sample's stack: 1 pass, 0 filtered out, -1 no space. lr:
  * the spliced link register, or NULL. */
-static int stack_passes(Ctx *c, uint32_t leaf, uint64_t time_ns, const AggFrameRef *lr)
+static int atree_stack_passes(Ctx *c, uint32_t leaf, uint64_t time_ns, const AggFrameRef *lr)
 {
     const SessionQuery *q = &c->p->h.query;
     Index *x = c->x;
@@ -323,22 +323,22 @@ static int stack_passes(Ctx *c, uint32_t leaf, uint64_t time_ns, const AggFrameR
     }
     while (cnt) {
         uint32_t n = x->chain[--cnt];
-        uint32_t k = node_keys(c, n, time_ns, false, keys);
+        uint32_t k = atree_node_keys(c, n, time_ns, false, keys);
         for (uint32_t i = 0; i < k; i++)
-            bits |= key_bits(c, &keys[i], key_shown(c, &keys[i], &sys));
+            bits |= atree_key_bits(c, &keys[i], atree_key_shown(c, &keys[i], &sys));
         x->ninfo[n].bits = bits | NODE_KNOWN;
         x->ninfo[n].sys = sys;
     }
     if (stub_leaf) {
         bits = x->ninfo[start].bits;
         if (lr) {
-            uint32_t k = lr_keys(c, lr, keys);
+            uint32_t k = atree_lr_keys(c, lr, keys);
             for (uint32_t i = 0; i < k; i++)
-                bits |= key_bits(c, &keys[i], key_shown(c, &keys[i], &sys));
+                bits |= atree_key_bits(c, &keys[i], atree_key_shown(c, &keys[i], &sys));
         }
-        uint32_t k = node_keys(c, leaf, time_ns, true, keys);
+        uint32_t k = atree_node_keys(c, leaf, time_ns, true, keys);
         for (uint32_t i = 0; i < k; i++)
-            bits |= key_bits(c, &keys[i], key_shown(c, &keys[i], &sys));
+            bits |= atree_key_bits(c, &keys[i], atree_key_shown(c, &keys[i], &sys));
     } else {
         bits = x->ninfo[leaf].bits;
     }
@@ -350,12 +350,12 @@ static int stack_passes(Ctx *c, uint32_t leaf, uint64_t time_ns, const AggFrameR
 }
 
 /* Descend the tree for one frame's keys. SESSION_NONE: no space. */
-static uint32_t descend_keys(Ctx *c, uint32_t cur, const AggFuncKey *keys, uint32_t k, bool *sys)
+static uint32_t atree_descend_keys(Ctx *c, uint32_t cur, const AggFuncKey *keys, uint32_t k, bool *sys)
 {
     for (uint32_t i = 0; i < k; i++) {
-        if (!key_shown(c, &keys[i], sys))
+        if (!atree_key_shown(c, &keys[i], sys))
             continue;
-        uint32_t f = func_get(c, &keys[i]);
+        uint32_t f = atree_func_get(c, &keys[i]);
         if (f == SESSION_NONE)
             return SESSION_NONE;
         cur = child_get(c, &c->x->td, cur, f);
@@ -366,17 +366,17 @@ static uint32_t descend_keys(Ctx *c, uint32_t cur, const AggFuncKey *keys, uint3
 }
 
 /* Descend the tree for one session node's keys. SESSION_NONE: no space. */
-static uint32_t descend(Ctx *c, uint32_t cur, uint32_t snode, uint64_t time_ns, bool stub_ok,
+static uint32_t atree_descend(Ctx *c, uint32_t cur, uint32_t snode, uint64_t time_ns, bool stub_ok,
                         bool *sys)
 {
     AggFuncKey keys[KEYS_MAX];
-    uint32_t k = node_keys(c, snode, time_ns, stub_ok, keys);
-    return descend_keys(c, cur, keys, k, sys);
+    uint32_t k = atree_node_keys(c, snode, time_ns, stub_ok, keys);
+    return atree_descend_keys(c, cur, keys, k, sys);
 }
 
 /* The top-down tree node a sample's leaf maps to, with lr (or NULL) spliced
  * between the leaf and its parent. SESSION_NONE: no space. */
-static uint32_t leaf_tree_node(Ctx *c, uint32_t leaf, uint64_t time_ns, const AggFrameRef *lr)
+static uint32_t atree_leaf_tree_node(Ctx *c, uint32_t leaf, uint64_t time_ns, const AggFrameRef *lr)
 {
     Index *x = c->x;
     const SessionNode *ln = session_node(c->s, leaf);
@@ -393,7 +393,7 @@ static uint32_t leaf_tree_node(Ctx *c, uint32_t leaf, uint64_t time_ns, const Ag
         sys = x->ninfo[u].sys != 0;
     while (cnt) {
         uint32_t n = x->chain[--cnt];
-        cur = descend(c, cur, n, time_ns, false, &sys);
+        cur = atree_descend(c, cur, n, time_ns, false, &sys);
         if (cur == SESSION_NONE)
             return SESSION_NONE;
         x->ninfo[n].tree = cur;
@@ -402,11 +402,11 @@ static uint32_t leaf_tree_node(Ctx *c, uint32_t leaf, uint64_t time_ns, const Ag
     if (stub_leaf) {
         if (lr) {
             AggFuncKey keys[KEYS_MAX];
-            cur = descend_keys(c, cur, keys, lr_keys(c, lr, keys), &sys);
+            cur = atree_descend_keys(c, cur, keys, atree_lr_keys(c, lr, keys), &sys);
             if (cur == SESSION_NONE)
                 return SESSION_NONE;
         }
-        return descend(c, cur, leaf, time_ns, true, &sys);
+        return atree_descend(c, cur, leaf, time_ns, true, &sys);
     }
     return cur;
 }
@@ -458,7 +458,7 @@ static bool mark_dirty(Ctx *c, uint32_t t)
 }
 
 /* One sample into the tree. 1 added, 0 filtered, -1 no space. */
-static int add_sample(Ctx *c, uint32_t thread, uint32_t leaf, uint64_t lr, uint64_t time_ns, uint64_t w)
+static int atree_add_sample(Ctx *c, uint32_t thread, uint32_t leaf, uint64_t lr, uint64_t time_ns, uint64_t w)
 {
     if (!thread_passes(c, thread))
         return 0;
@@ -468,11 +468,11 @@ static int add_sample(Ctx *c, uint32_t thread, uint32_t leaf, uint64_t lr, uint6
     const AggFrameRef *spliced =
         agg_splice(&c->x->splice, c->s, c->upto, c->r, leaf, lr, time_ns, &lref) ? &lref : NULL;
     if (c->filtered) {
-        int ok = stack_passes(c, leaf, time_ns, spliced);
+        int ok = atree_stack_passes(c, leaf, time_ns, spliced);
         if (ok <= 0)
             return ok;
     }
-    uint32_t t = leaf_tree_node(c, leaf, time_ns, spliced);
+    uint32_t t = atree_leaf_tree_node(c, leaf, time_ns, spliced);
     if (t == SESSION_NONE)
         return -1;
     AggTreeNode *n = seg_at(&c->p->tree, t);
@@ -597,7 +597,7 @@ static bool wait_overlap(const SessionWaitSample *w, const SessionQuery *q, uint
     return true;
 }
 
-static AggStatus fold_cpu(Ctx *c, const AggCancel *cancel)
+static AggStatus atree_fold_cpu(Ctx *c, const AggCancel *cancel)
 {
     const Session *s = c->s;
     const SessionQuery *q = &c->p->h.query;
@@ -619,7 +619,7 @@ static AggStatus fold_cpu(Ctx *c, const AggCancel *cancel)
         const SessionCpuSample *sm = session_cpu_sample(s, i);
         if (sm->time_ns >= c->upto->time_ns || sm->time_ns >= q->end_ns)
             break;
-        if (add_sample(c, sm->thread, sm->node, sm->lr, sm->time_ns, cpu_weight(c, sm->time_ns)) < 0) {
+        if (atree_add_sample(c, sm->thread, sm->node, sm->lr, sm->time_ns, cpu_weight(c, sm->time_ns)) < 0) {
             st = AGG_NO_SPACE;
             break;
         }
@@ -665,7 +665,7 @@ static AggStatus fold_wait(Ctx *c, const AggCancel *cancel)
         uint64_t weight;
         if (!wait_overlap(w, q, &weight))
             continue;
-        if (add_sample(c, w->thread, w->node, w->lr, w->time_ns, weight) < 0) {
+        if (atree_add_sample(c, w->thread, w->node, w->lr, w->time_ns, weight) < 0) {
             st = AGG_NO_SPACE;
             break;
         }
@@ -696,10 +696,10 @@ AggStatus agg_profile_fold(AggProfile *p, const Session *s, const SessionSnapsho
     c.hide = (q->flags & QUERY_HIDE_SYSTEM) != 0;
     c.collapse = (q->flags & QUERY_COLLAPSE_SYSTEM) != 0;
     c.filtered = q->module_count || q->search_len;
-    if (!ensure_ninfo(&c))
+    if (!atree_ensure_ninfo(&c))
         return AGG_NO_SPACE;
 
-    AggStatus st = q->mode == QUERY_WAITING ? fold_wait(&c, cancel) : fold_cpu(&c, cancel);
+    AggStatus st = q->mode == QUERY_WAITING ? fold_wait(&c, cancel) : atree_fold_cpu(&c, cancel);
     if (st == AGG_CANCELLED)
         return st;
 
@@ -737,7 +737,7 @@ AggStatus agg_profile_fold(AggProfile *p, const Session *s, const SessionSnapsho
 
 /* --------------------------------------------------------- create, release */
 
-static void *copy_list(Arena *a, const void *src, size_t bytes)
+static void *atree_copy_list(Arena *a, const void *src, size_t bytes)
 {
     if (!bytes || !src)
         return NULL;
@@ -769,19 +769,19 @@ AggProfile *agg_profile_create(const SessionQuery *q, uint64_t serial)
     SessionQuery *pq = &p->h.query;
     bool ok = true;
     if (q->thread_count) {
-        pq->threads = copy_list(ar, q->threads, (size_t)q->thread_count * sizeof(uint32_t));
+        pq->threads = atree_copy_list(ar, q->threads, (size_t)q->thread_count * sizeof(uint32_t));
         ok = ok && pq->threads;
     }
     if (q->process_count) {
-        pq->processes = copy_list(ar, q->processes, (size_t)q->process_count * sizeof(uint32_t));
+        pq->processes = atree_copy_list(ar, q->processes, (size_t)q->process_count * sizeof(uint32_t));
         ok = ok && pq->processes;
     }
     if (q->module_count) {
-        pq->modules = copy_list(ar, q->modules, (size_t)q->module_count * sizeof(SymModule));
+        pq->modules = atree_copy_list(ar, q->modules, (size_t)q->module_count * sizeof(SymModule));
         ok = ok && pq->modules;
     }
     if (q->search_len) {
-        pq->search = copy_list(ar, q->search, q->search_len);
+        pq->search = atree_copy_list(ar, q->search, q->search_len);
         ok = ok && pq->search;
     }
     x->chain = arena_push(ar, (size_t)CHAIN_MAX * sizeof *x->chain);

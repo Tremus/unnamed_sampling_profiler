@@ -158,43 +158,4 @@ void backend_native_start_error(const Backend *b, char *buf, size_t cap);
  * (src/capture/windows/windows_backend.c); POSIX helpers adopt the child. */
 bool backend_native_target_proc(Backend *b, uint32_t pid, OsProc *out);
 
-/* `profiler-helper --selfcheck` (root, or elevated on Windows): set up the
- * platform's tracing with the helper itself as the target, print every step
- * and its result, sample briefly, pause, resume, change the rate, tear down
- * and check the system trace state is released; then the same through the
- * backend interface. Prints to stdout. Returns 0 when every check passed, 3
- * when another tool holds the trace session, 4 when the session was taken
- * during the check (then left alone, not restored; on Windows the session is
- * already gone and only the machine-wide profile interval, ours, is put
- * back), 1 otherwise. Defined in
- * src/capture/<os>/ (macos/selfcheck.c, windows/selfcheck_win.c). */
-int backend_native_selfcheck(void);
-
-/* The Windows selfcheck's burner child: `profiler-helper --selfcheck-burn
- * <ms>` keeps one thread on the CPU for ms and exits 0 (the backend part of
- * the selfcheck attaches to it, so its target is not the process consuming
- * the trace). `--selfcheck-burn <ms> <parent pid>`: it also exits (1) when
- * the selfcheck, parent_pid, is gone. Windows only
- * (src/capture/windows/selfcheck_win.c). */
-int backend_native_selfcheck_burn(uint32_t ms, uint32_t parent_pid);
-
-
-
-/* `profiler-helper --selftest` (root, or elevated on Windows): the compatibility check of src/capture/selftest.h
- * against the real backend: launches a built-in workload of known shape as
- * user (the invoking user, never root or elevated), captures it and prints
- * PASS, FAIL or SKIP per claim (selftest.h) with the OS version; then attaches
- * to a running workload (macOS: one that refuses debuggers). On Windows user
- * is only compared with the launch parent, an unelevated explorer.exe of the
- * same account. Returns 0 when no claim failed, 1 when one
- * did, 2 when not root or not elevated, 3 when another tool holds the trace
- * session. Defined in src/capture/<os>/ (macos/selftest_macos.c,
- * windows/selftest_windows.c). */
-int backend_native_selftest(const OsUser *user);
-
-/* The selftest's workload: `profiler-helper --selftest-workload <mode> <ms>`,
- * argv being mode and ms. Runs as the user (refuses root, and elevation on
- * Windows), never returns on success. Defined beside backend_native_selftest. */
-int backend_native_selftest_workload(int argc, char **argv);
-
 #endif

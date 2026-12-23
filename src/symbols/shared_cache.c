@@ -30,7 +30,7 @@
 #define MAX_FILES        520u
 #define MAX_MAPPINGS     4096u
 #define MAX_IMAGES       (1u << 20)
-#define MAX_NAME         (1u << 20)
+#define SC_MAX_NAME         (1u << 20)
 #define MAX_GROUP        256u
 #define MAX_CMDS_SIZE    (1u << 22)
 
@@ -99,7 +99,7 @@ struct SharedCache {
     Arena    arena;
 };
 
-static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint32_t sc_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 const char *shared_cache_error_string(SharedCacheError e) {
@@ -128,7 +128,7 @@ static bool map_file(const char *path, File *f) {
 /* Magic "dyld_v1"; the header must hold the UUID. */
 static bool header_ok(const File *f) {
     if (f->size < 0x70 || memcmp(f->data, "dyld_v1", 7) != 0) return false;
-    uint32_t mo = rd32(f->data + H_MAPPING_OFF);
+    uint32_t mo = sc_rd32(f->data + H_MAPPING_OFF);
     return mo >= H_UUID + 16 && mo <= f->size;
 }
 
@@ -165,7 +165,7 @@ bool shared_cache_find(const char *const *dirs, const uint8_t uuid[16], char *pa
             OsError re = os_file_read_at(fd, h, sizeof h, 0, &got);
             os_file_close(&fd);
             if (re != OS_OK || got != sizeof h || memcmp(h, "dyld_v1", 7) != 0) continue;
-            if (rd32(h + H_MAPPING_OFF) < H_UUID + 16) continue;
+            if (sc_rd32(h + H_MAPPING_OFF) < H_UUID + 16) continue;
             if (memcmp(h + H_UUID, uuid, 16) != 0) continue;
             memcpy(path, full, (size_t)n + 1);
             os_dir_close(&d);
@@ -249,14 +249,14 @@ void shared_cache_close(SharedCache *c) {
 
 static bool read_mappings(SharedCache *c, uint32_t file, uint32_t *total_out, Map *out) {
     const File *f = &c->files[file];
-    uint32_t mo = rd32(f->data + H_MAPPING_OFF), n = rd32(f->data + H_MAPPING_COUNT);
+    uint32_t mo = sc_rd32(f->data + H_MAPPING_OFF), n = sc_rd32(f->data + H_MAPPING_COUNT);
     if (n > MAX_MAPPINGS || (uint64_t)mo + (uint64_t)n * 32 > f->size) return false;
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *p = f->data + mo + (size_t)i * 32;
         if (out) {
             Map *m = &out[*total_out];
             m->addr = rd64(p); m->size = rd64(p + 8); m->fileoff = rd64(p + 16);
-            m->file = file; m->pad = rd32(p + 28); /* initProt */
+            m->file = file; m->pad = sc_rd32(p + 28); /* initProt */
             if (m->size == 0 || m->addr + m->size < m->addr) continue; /* empty or wraps: drop */
         }
         if (out) (*total_out)++;
@@ -275,8 +275,8 @@ static int cmp_order(const void *a, const void *b) {
 static void setup_local_info(SharedCache *c, const File *src, uint64_t off, uint64_t size) {
     if (size < 24 || off > src->size || size > src->size - off) return;
     const uint8_t *info = src->data + off;
-    uint32_t nloff = rd32(info), nlcount = rd32(info + 4), stroff = rd32(info + 8);
-    uint32_t strsize = rd32(info + 12), entoff = rd32(info + 16), entcount = rd32(info + 20);
+    uint32_t nloff = sc_rd32(info), nlcount = sc_rd32(info + 4), stroff = sc_rd32(info + 8);
+    uint32_t strsize = sc_rd32(info + 12), entoff = sc_rd32(info + 16), entcount = sc_rd32(info + 20);
     size_t esz = c->entries64 ? 16 : 12;
     if ((uint64_t)nloff + (uint64_t)nlcount * 16 > size) return;
     if ((uint64_t)stroff + strsize > size) return;
@@ -302,14 +302,14 @@ SharedCacheError shared_cache_open(SharedCache **out, const char *path, const ui
     c->nfiles = 1;
     const File *mf = &c->files[0];
     if (!header_ok(mf)) goto fail;
-    uint32_t mo = rd32(mf->data + H_MAPPING_OFF);
+    uint32_t mo = sc_rd32(mf->data + H_MAPPING_OFF);
     c->mapping_offset = mo;
     memcpy(c->uuid, mf->data + H_UUID, 16);
     if (uuid && memcmp(uuid, c->uuid, 16) != 0) { err = SHARED_CACHE_ERR_UUID; goto fail; }
 
     /* Subcaches. */
     if (have(mo, H_SUBCACHE_OFF + 8)) {
-        uint32_t so = rd32(mf->data + H_SUBCACHE_OFF), sn = rd32(mf->data + H_SUBCACHE_OFF + 4);
+        uint32_t so = sc_rd32(mf->data + H_SUBCACHE_OFF), sn = sc_rd32(mf->data + H_SUBCACHE_OFF + 4);
         bool v2 = mo > H_CACHE_SUBTYPE;
         size_t esz = v2 ? 56 : 24;
         if (sn > MAX_FILES - 2 || (uint64_t)so + (uint64_t)sn * esz > mf->size) goto fail;
@@ -376,7 +376,7 @@ SharedCacheError shared_cache_open(SharedCache **out, const char *path, const ui
     /* Local symbols: the .symbols file's header, else the main file's. */
     c->entries64 = have(mo, H_SYMBOL_UUID);
     if (symfile) {
-        uint32_t smo = rd32(symfile->data + H_MAPPING_OFF);
+        uint32_t smo = sc_rd32(symfile->data + H_MAPPING_OFF);
         if (have(smo, H_LOCAL_OFF + 16))
             setup_local_info(c, symfile, rd64(symfile->data + H_LOCAL_OFF), rd64(symfile->data + H_LOCAL_OFF + 8));
     } else if (have(mo, H_LOCAL_OFF + 16)) {
@@ -391,8 +391,8 @@ SharedCacheError shared_cache_open(SharedCache **out, const char *path, const ui
         from_text = in != 0;
     }
     if (!from_text) {
-        if (mo > H_IMAGES_OFF) { io = rd32(mf->data + H_IMAGES_OFF); in = rd32(mf->data + H_IMAGES_OFF + 4); }
-        else if (have(mo, H_IMAGES_OLD_OFF + 8)) { io = rd32(mf->data + H_IMAGES_OLD_OFF); in = rd32(mf->data + H_IMAGES_OLD_OFF + 4); }
+        if (mo > H_IMAGES_OFF) { io = sc_rd32(mf->data + H_IMAGES_OFF); in = sc_rd32(mf->data + H_IMAGES_OFF + 4); }
+        else if (have(mo, H_IMAGES_OLD_OFF + 8)) { io = sc_rd32(mf->data + H_IMAGES_OLD_OFF); in = sc_rd32(mf->data + H_IMAGES_OLD_OFF + 4); }
     }
     if (in > MAX_IMAGES || io > mf->size || in * 32 > mf->size - io) goto fail;
     c->nrecs = (uint32_t)in;
@@ -411,9 +411,9 @@ SharedCacheError shared_cache_open(SharedCache **out, const char *path, const ui
         uint64_t pathoff;
         if (from_text) {
             memcpy(r->uuid, e, 16); r->has_uuid = true;
-            r->addr = rd64(e + 16); r->text_size = rd32(e + 24); pathoff = rd32(e + 28);
+            r->addr = rd64(e + 16); r->text_size = sc_rd32(e + 24); pathoff = sc_rd32(e + 28);
         } else {
-            r->addr = rd64(e); pathoff = rd32(e + 24);
+            r->addr = rd64(e); pathoff = sc_rd32(e + 24);
         }
         r->path = path_cstr(mf, pathoff, &r->path_len);
         if (!r->path) { r->path = ""; r->path_len = 0; }
@@ -497,7 +497,7 @@ static const uint8_t *lk_span(const SharedCache *c, const Seg *lk, uint64_t off,
     return p;
 }
 
-static bool uleb(const uint8_t **p, const uint8_t *end, uint64_t *v) {
+static bool sc_uleb(const uint8_t **p, const uint8_t *end, uint64_t *v) {
     uint64_t r = 0;
     unsigned shift = 0;
     while (*p < end) {
@@ -513,7 +513,7 @@ static bool uleb(const uint8_t **p, const uint8_t *end, uint64_t *v) {
 static const char *name_at(const char *strs, size_t avail, uint32_t strx, uint32_t *len) {
     if ((size_t)strx >= avail) return NULL;
     size_t rem = avail - strx;
-    if (rem > MAX_NAME) rem = MAX_NAME;
+    if (rem > SC_MAX_NAME) rem = SC_MAX_NAME;
     const char *e = memchr(strs + strx, 0, rem);
     if (!e) return NULL;
     *len = (uint32_t)(e - (strs + strx));
@@ -523,10 +523,10 @@ static const char *name_at(const char *strs, size_t avail, uint32_t strx, uint32
 typedef struct {
     const uint8_t *nlist; uint32_t n;
     const char *strs; size_t avail;
-} Src;
+} ScSrc;
 
 /* Defined code symbols of one nlist array; fills out when not NULL. */
-static uint32_t scan_src(const Src *s, const uint8_t *code, uint64_t text_vm, Sym *out) {
+static uint32_t scan_src(const ScSrc *s, const uint8_t *code, uint64_t text_vm, Sym *out) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < s->n; i++) {
         const uint8_t *e = s->nlist + (size_t)i * 16;
@@ -536,7 +536,7 @@ static uint32_t scan_src(const Src *s, const uint8_t *code, uint64_t text_vm, Sy
         uint64_t v = rd64(e + 8);
         if (v < text_vm) continue;
         uint32_t len;
-        const char *nm = name_at(s->strs, s->avail, rd32(e), &len);
+        const char *nm = name_at(s->strs, s->avail, sc_rd32(e), &len);
         if (!nm || len == 0) continue;
         if (out) {
             out[count].offset = v - text_vm; out[count].name = nm;
@@ -593,11 +593,11 @@ static bool load_image(SharedCache *c, uint32_t idx) {
     ImgRec *r = &c->recs[idx];
     size_t avail;
     const uint8_t *h = vm_span(c, r->addr, &avail);
-    if (!h || avail < 32 || rd32(h) != MH_MAGIC_64) return false;
-    uint32_t ncmds = rd32(h + 16), szcmds = rd32(h + 20);
+    if (!h || avail < 32 || sc_rd32(h) != MH_MAGIC_64) return false;
+    uint32_t ncmds = sc_rd32(h + 16), szcmds = sc_rd32(h + 20);
     if (szcmds > avail - 32 || szcmds > MAX_CMDS_SIZE || ncmds > szcmds / 8) return false;
-    im->filetype = rd32(h + 12);
-    im->mhflags = rd32(h + 24);
+    im->filetype = sc_rd32(h + 12);
+    im->mhflags = sc_rd32(h + 24);
 
     const uint8_t *lcs = h + 32, *lend = lcs + szcmds;
     Seg lk = {0, 0, 0, false};
@@ -617,11 +617,11 @@ static bool load_image(SharedCache *c, uint32_t idx) {
         uint32_t li = 0, ri = 0;
         for (uint32_t i = 0; i < ncmds; i++) {
             if ((size_t)(lend - p) < 8) return false;
-            uint32_t cmd = rd32(p), sz = rd32(p + 4);
+            uint32_t cmd = sc_rd32(p), sz = sc_rd32(p + 4);
             if (sz < 8 || sz > (size_t)(lend - p)) return false;
             if (cmd == LC_SEGMENT_64) {
                 if (sz < 72) return false;
-                uint32_t ns = rd32(p + 64);
+                uint32_t ns = sc_rd32(p + 64);
                 if (ns > (sz - 72) / 80) return false;
                 bool is_text = memcmp(p + 8, "__TEXT", 7) == 0;
                 bool is_lk = memcmp(p + 8, "__LINKEDIT", 11) == 0;
@@ -632,7 +632,7 @@ static bool load_image(SharedCache *c, uint32_t idx) {
                 for (uint32_t s = 0; s < ns; s++) {
                     const uint8_t *sp = p + 72 + (size_t)s * 80;
                     nsect++;
-                    bool iscode = (rd32(sp + 64) & SECT_CODE_FLAGS) != 0;
+                    bool iscode = (sc_rd32(sp + 64) & SECT_CODE_FLAGS) != 0;
                     if (pass == 0 && nsect < 256) code[nsect] = iscode;
                     bool in_text = memcmp(sp + 16, "__TEXT", 7) == 0;
                     if (iscode && in_text) {
@@ -647,24 +647,24 @@ static bool load_image(SharedCache *c, uint32_t idx) {
                 }
             } else if (cmd == LC_SYMTAB && pass == 0) {
                 if (sz < 24) return false;
-                symoff = rd32(p + 8); nsyms = rd32(p + 12); stroff = rd32(p + 16);
+                symoff = sc_rd32(p + 8); nsyms = sc_rd32(p + 12); stroff = sc_rd32(p + 16);
                 have_symtab = true;
             } else if (cmd == LC_DYSYMTAB && pass == 0) {
                 if (sz < 32) return false;
-                iundef = rd32(p + 24); nundef = rd32(p + 28);
+                iundef = sc_rd32(p + 24); nundef = sc_rd32(p + 28);
             } else if (cmd == LC_FUNCTION_STARTS && pass == 0) {
                 if (sz < 16) return false;
-                fs_off = rd32(p + 8); fs_size = rd32(p + 12);
+                fs_off = sc_rd32(p + 8); fs_size = sc_rd32(p + 12);
             } else if (cmd == LC_DYLD_EXPORTS_TRIE && pass == 0) {
                 if (sz < 16) return false;
-                ex_off = rd32(p + 8); ex_size = rd32(p + 12); have_ex = true;
+                ex_off = sc_rd32(p + 8); ex_size = sc_rd32(p + 12); have_ex = true;
             } else if ((cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) && pass == 0 && !have_ex) {
                 if (sz < 48) return false;
-                ex_off = rd32(p + 40); ex_size = rd32(p + 44); have_ex = ex_size != 0;
+                ex_off = sc_rd32(p + 40); ex_size = sc_rd32(p + 44); have_ex = ex_size != 0;
             } else if (cmd == LC_ID_DYLIB || cmd == 0x0C || cmd == 0x80000018u || cmd == 0x8000001Fu
                        || cmd == 0x20 || cmd == 0x80000023u) {
                 if (sz < 24) return false;
-                uint32_t no = rd32(p + 8);
+                uint32_t no = sc_rd32(p + 8);
                 const char *nm = NULL;
                 uint32_t nl = 0;
                 if (no >= 24 && no < sz) {
@@ -713,7 +713,7 @@ static bool load_image(SharedCache *c, uint32_t idx) {
     }
 
     /* Symbol table, in the shared linkedit. */
-    Src srcs[2];
+    ScSrc srcs[2];
     uint32_t nsrc = 0;
     if (have_symtab && nsyms <= (lk.vmsize / 16)) {
         size_t sa = 0;
@@ -734,8 +734,8 @@ static bool load_image(SharedCache *c, uint32_t idx) {
         else ok = main_file_offset(c, r->addr, &want);
         for (uint32_t i = 0; ok && i < c->l_nentries; i++) {
             const uint8_t *e = c->l_entries + (size_t)i * (c->entries64 ? 16 : 12);
-            uint64_t dof = c->entries64 ? rd64(e) : rd32(e);
-            uint32_t start = rd32(e + (c->entries64 ? 8 : 4)), cnt = rd32(e + (c->entries64 ? 12 : 8));
+            uint64_t dof = c->entries64 ? rd64(e) : sc_rd32(e);
+            uint32_t start = sc_rd32(e + (c->entries64 ? 8 : 4)), cnt = sc_rd32(e + (c->entries64 ? 12 : 8));
             if (dof != want) continue;
             if (start <= c->l_nnlist && cnt <= c->l_nnlist - start) {
                 srcs[nsrc].nlist = c->l_nlist + (size_t)start * 16; srcs[nsrc].n = cnt;
@@ -768,7 +768,7 @@ static bool load_image(SharedCache *c, uint32_t idx) {
             uint64_t cur = 0;
             while (q < qe) {
                 uint64_t d;
-                if (!uleb(&q, qe, &d) || d == 0) break;
+                if (!sc_uleb(&q, qe, &d) || d == 0) break;
                 if (d > UINT64_MAX - cur) break;
                 cur += d;
                 st[n++] = cur;
@@ -937,7 +937,7 @@ bool shared_cache_import(SharedCache *c, uint32_t image, const char *symbol, siz
         const uint8_t *e = im->nlist + (size_t)(im->iundef + i) * 16;
         if ((e[4] & 0xE0) != 0 || (e[4] & 0x0E) != 0) continue; /* N_UNDF */
         uint32_t nl;
-        const char *nm = name_at(im->strs, im->stravail, rd32(e), &nl);
+        const char *nm = name_at(im->strs, im->stravail, sc_rd32(e), &nl);
         if (!nm || nl != len || memcmp(nm, symbol, len) != 0) continue;
         uint32_t ord = e[7]; /* GET_LIBRARY_ORDINAL(n_desc) */
         *lib = ""; *lib_len = 0;

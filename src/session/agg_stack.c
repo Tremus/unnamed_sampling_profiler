@@ -6,9 +6,9 @@
 
 #include "session/agg_stack.h"
 
-#define NODE_KNOWN    0x1u
-#define NODE_MOD_HIT  0x2u
-#define NODE_NAME_HIT 0x4u
+#define NODE_KNOWN    0x01u
+#define NODE_MOD_HIT  0x02u
+#define NODE_NAME_HIT 0x04u
 #define CHAIN_MAX     65540u
 
 /* ------------------------------------------------------- tree and functions */
@@ -45,7 +45,7 @@ static uint32_t func_get(AggStackMap *m, const AggFuncKey *key)
     return f;
 }
 
-static uint32_t tree_new(AggStackMap *m, uint32_t parent, uint32_t func, uint32_t depth)
+static uint32_t stack_tree_new(AggStackMap *m, uint32_t parent, uint32_t func, uint32_t depth)
 {
     AggTreeNode *n = seg_push(m->tree, m->a);
     if (!n)
@@ -61,7 +61,7 @@ static uint32_t tree_new(AggStackMap *m, uint32_t parent, uint32_t func, uint32_
     return m->tree->pending - 1u;
 }
 
-static uint32_t child_get(AggStackMap *m, uint32_t parent, uint32_t func)
+static uint32_t stack_child_get(AggStackMap *m, uint32_t parent, uint32_t func)
 {
     uint32_t k[2] = { parent, func };
     uint64_t h = agg_pair_hash(parent, func);
@@ -69,7 +69,7 @@ static uint32_t child_get(AggStackMap *m, uint32_t parent, uint32_t func)
     if (n != SESSION_NONE)
         return n;
     AggTreeNode *par = seg_at(m->tree, parent);
-    n = tree_new(m, parent, func, par->depth + 1u);
+    n = stack_tree_new(m, parent, func, par->depth + 1u);
     if (n == SESSION_NONE)
         return SESSION_NONE;
     if (!table_add(m->a, &m->ttab, h, n)) {
@@ -98,7 +98,7 @@ bool agg_stackmap_init(AggStackMap *m, Arena *a, const SessionQuery *q,
     m->chain = arena_push(a, (size_t)CHAIN_MAX * sizeof *m->chain);
     if (!m->chain || !agg_splice_init(&m->splice, a))
         return false;
-    if (tree_new(m, SESSION_NONE, SESSION_NONE, 0) != 0)
+    if (stack_tree_new(m, SESSION_NONE, SESSION_NONE, 0) != 0)
         return false;
     return true;
 }
@@ -287,7 +287,7 @@ static uint32_t descend_keys(AggStackMap *m, uint32_t cur, const AggFuncKey *key
         uint32_t f = func_get(m, &keys[i]);
         if (f == SESSION_NONE)
             return SESSION_NONE;
-        cur = child_get(m, cur, f);
+        cur = stack_child_get(m, cur, f);
         if (cur == SESSION_NONE)
             return SESSION_NONE;
     }

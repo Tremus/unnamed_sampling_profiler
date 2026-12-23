@@ -30,7 +30,7 @@ static bool           s_zoomed;               /* the user zoomed or panned: stop
 static uint32_t       s_epoch;                /* session epoch the statics belong to */
 static uint32_t       s_synced_gen = UINT32_MAX;  /* query_gen the marks were last taken from */
 
-static const char *base_name(const char *path)
+static const char *tl_base_name(const char *path)
 {
     const char *s = strrchr(path, '/');
     return s ? s + 1 : path;
@@ -194,7 +194,7 @@ void view_timeline_draw(ViewCtx *vc)
                 pid = p->pid;
                 name = string_at(vc, atomic_load_acquire_u32(&p->name));
             }
-            tracks[ntracks] = (cui_trace_track){ name ? fmt_frame(ui, "%s (pid %u)", base_name(name), pid)
+            tracks[ntracks] = (cui_trace_track){ name ? fmt_frame(ui, "%s (pid %u)", tl_base_name(name), pid)
                                                       : fmt_frame(ui, "pid %u", pid), false };
             track_thread[ntracks] = SESSION_NONE;
             ntracks++;

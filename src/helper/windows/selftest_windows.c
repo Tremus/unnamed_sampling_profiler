@@ -1,9 +1,9 @@
 /* profiler-helper --selftest on Windows: the native env of
  * selftest.h, and the workload it launches. The shape is
- * src/capture/macos/selftest_macos.c's.
+ * src/helper/macos/selftest_macos.c's.
  *
  * The workload is built in: the helper launches its own executable with
- * `--selftest-workload <mode> <ms>` (backend_native_selftest_workload,
+ * `--selftest-workload <mode> <ms>` (helper_selftest_workload,
  * dispatched by main before anything else; it refuses to run elevated). The
  * launch goes through the backend as every launch does, with
  * an unelevated explorer.exe of the same account as the parent, so the
@@ -55,10 +55,10 @@
 #include "base/os_user.h"
 #include "capture/backend.h"
 #include "capture/proclist.h"
-#include "capture/selftest.h"
 #include "capture/windows/etw_session.h"
 #include "capture/windows/etw_types.h"
 #include "capture/windows/windows_backend.h"
+#include "helper/selftest.h"
 
 #include <windows.h> /* after the project headers: winerror.h defines SEVERITY_ERROR, an events.h name */
 
@@ -244,7 +244,7 @@ static uint32_t own_context_switches(void)
 #endif
 }
 
-int backend_native_selftest_workload(int argc, char **argv)
+int helper_selftest_workload(int argc, char **argv)
 {
     if (argc != 2) return 2;
     char *end;
@@ -519,7 +519,7 @@ static void on_int(int sig)
     g_interrupted = 1;
 }
 
-int backend_native_selftest(const OsUser *user)
+int helper_selftest(const OsUser *user)
 {
     static WinEnv w;
     static SelftestEnv env;

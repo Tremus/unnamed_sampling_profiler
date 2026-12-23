@@ -17,7 +17,7 @@
 #define PATH_CAP      1024
 #define KEY_EXE       "CFBundleExecutable"
 
-static void set_err(char *err, size_t cap, const char *msg)
+static void bundle_set_err(char *err, size_t cap, const char *msg)
 {
     if (err && cap) snprintf(err, cap, "%s", msg);
 }
@@ -295,41 +295,41 @@ bool bundle_is_app(const char *path)
 bool bundle_resolve(const char *path, char *exe, size_t exe_cap, char *dir, size_t dir_cap, char *err, size_t err_cap)
 {
     char p[PATH_CAP], real[PATH_CAP];
-    if (!path || !path[0]) { set_err(err, err_cap, "Choose an application first."); return false; }
-    if (!strip_slashes(path, p, sizeof p)) { set_err(err, err_cap, "The application path is too long."); return false; }
+    if (!path || !path[0]) { bundle_set_err(err, err_cap, "Choose an application first."); return false; }
+    if (!strip_slashes(path, p, sizeof p)) { bundle_set_err(err, err_cap, "The application path is too long."); return false; }
     OsFileInfo fi;
-    if (os_real_path(p, real, sizeof real) != OS_OK) { set_err(err, err_cap, "No such application."); return false; }
-    if (os_stat(real, true, &fi) != OS_OK || fi.kind != OS_KIND_DIR) { set_err(err, err_cap, "That is not an application bundle."); return false; }
+    if (os_real_path(p, real, sizeof real) != OS_OK) { bundle_set_err(err, err_cap, "No such application."); return false; }
+    if (os_stat(real, true, &fi) != OS_OK || fi.kind != OS_KIND_DIR) { bundle_set_err(err, err_cap, "That is not an application bundle."); return false; }
 
     char plist[PATH_CAP];
     if (snprintf(plist, sizeof plist, "%s/Contents/Info.plist", real) >= (int)sizeof plist) {
-        set_err(err, err_cap, "The application path is too long.");
+        bundle_set_err(err, err_cap, "The application path is too long.");
         return false;
     }
     /* a regular file (a link is followed), at most PLIST_MAX bytes */
     char *data = NULL;
     size_t len = 0;
     OsError e = os_file_read_all(plist, 0, PLIST_MAX, &data, &len);
-    if (e == OS_ERR_TOO_BIG) { set_err(err, err_cap, "Info.plist is too large to be one."); return false; }
+    if (e == OS_ERR_TOO_BIG) { bundle_set_err(err, err_cap, "Info.plist is too large to be one."); return false; }
     if (e == OS_ERR_NOT_FOUND || e == OS_ERR_NOT_DIR || e == OS_ERR_DENIED) {
-        set_err(err, err_cap, "The bundle has no Contents/Info.plist.");
+        bundle_set_err(err, err_cap, "The bundle has no Contents/Info.plist.");
         return false;
     }
-    if (e != OS_OK) { set_err(err, err_cap, "Info.plist cannot be read."); return false; }
+    if (e != OS_OK) { bundle_set_err(err, err_cap, "Info.plist cannot be read."); return false; }
 
     char name[NAME_MAX_LEN + 1];
     bool got = bundle_plist_executable((const unsigned char *)data, len, name, sizeof name);   /* an empty file fails here */
     free(data);
-    if (!got) { set_err(err, err_cap, "Info.plist does not name a usable CFBundleExecutable."); return false; }
+    if (!got) { bundle_set_err(err, err_cap, "Info.plist does not name a usable CFBundleExecutable."); return false; }
 
     char full[PATH_CAP];
     if (snprintf(full, sizeof full, "%s/Contents/MacOS/%s", real, name) >= (int)sizeof full) {
-        set_err(err, err_cap, "The executable path is too long.");
+        bundle_set_err(err, err_cap, "The executable path is too long.");
         return false;
     }
-    if (os_stat(full, true, &fi) != OS_OK) { set_err(err, err_cap, "The bundle's executable is missing (Contents/MacOS)."); return false; }
+    if (os_stat(full, true, &fi) != OS_OK) { bundle_set_err(err, err_cap, "The bundle's executable is missing (Contents/MacOS)."); return false; }
     if (fi.kind != OS_KIND_FILE || !os_file_is_executable(full)) {
-        set_err(err, err_cap, "The bundle's executable is not an executable file.");
+        bundle_set_err(err, err_cap, "The bundle's executable is not an executable file.");
         return false;
     }
 
@@ -338,7 +338,7 @@ bool bundle_resolve(const char *path, char *exe, size_t exe_cap, char *dir, size
     memcpy(parent, real, pl);
     parent[pl] = 0;
     if ((exe && strlen(full) >= exe_cap) || (dir && strlen(parent) >= dir_cap)) {
-        set_err(err, err_cap, "The executable path is too long.");
+        bundle_set_err(err, err_cap, "The executable path is too long.");
         return false;
     }
     if (exe) memcpy(exe, full, strlen(full) + 1);
@@ -354,9 +354,9 @@ bool bundle_is_app(const char *path) { (void)path; return false; }
 
 bool bundle_resolve(const char *path, char *exe, size_t exe_cap, char *dir, size_t dir_cap, char *err, size_t err_cap)
 {
-    if (!path || !path[0]) { set_err(err, err_cap, "Choose an executable first."); return false; }
+    if (!path || !path[0]) { bundle_set_err(err, err_cap, "Choose an executable first."); return false; }
     size_t n = strlen(path), dl = os_path_dir_len(path);
-    if ((exe && n >= exe_cap) || (dir && dl >= dir_cap)) { set_err(err, err_cap, "The executable path is too long."); return false; }
+    if ((exe && n >= exe_cap) || (dir && dl >= dir_cap)) { bundle_set_err(err, err_cap, "The executable path is too long."); return false; }
     if (exe) memcpy(exe, path, n + 1);
     if (dir) { memcpy(dir, path, dl); dir[dl] = 0; }
     return true;

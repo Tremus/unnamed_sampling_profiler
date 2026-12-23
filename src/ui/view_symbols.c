@@ -45,41 +45,41 @@ static struct {
     uint32_t    scanned;      /* session module instances examined */
     uint32_t    epoch;
     bool        epoch_known;
-} g;
+} g_syms;
 
 static void index_reset(void)
 {
-    g.n = 0;
-    g.scanned = 0;
-    if (g.seen) memset(g.seen, 0, (g.seen_cap + 7u) / 8u);
+    g_syms.n = 0;
+    g_syms.scanned = 0;
+    if (g_syms.seen) memset(g_syms.seen, 0, (g_syms.seen_cap + 7u) / 8u);
 }
 
 static bool seen_test_set(uint32_t id)
 {
-    if (id >= g.seen_cap) {
+    if (id >= g_syms.seen_cap) {
         uint32_t want = id + 1024u;
-        uint8_t *p = realloc(g.seen, (want + 7u) / 8u);
+        uint8_t *p = realloc(g_syms.seen, (want + 7u) / 8u);
         if (!p) return true; /* out of memory: leave it out */
-        memset(p + (g.seen_cap + 7u) / 8u, 0, (want + 7u) / 8u - (g.seen_cap + 7u) / 8u);
-        g.seen = p;
-        g.seen_cap = want;
+        memset(p + (g_syms.seen_cap + 7u) / 8u, 0, (want + 7u) / 8u - (g_syms.seen_cap + 7u) / 8u);
+        g_syms.seen = p;
+        g_syms.seen_cap = want;
     }
-    bool was = g.seen[id >> 3] & (1u << (id & 7u));
-    g.seen[id >> 3] |= (uint8_t)(1u << (id & 7u));
+    bool was = g_syms.seen[id >> 3] & (1u << (id & 7u));
+    g_syms.seen[id >> 3] |= (uint8_t)(1u << (id & 7u));
     return was;
 }
 
 static void index_push(uint32_t id)
 {
-    if (g.n >= IDX_MAX) return;
-    if (g.n == g.cap) {
-        uint32_t cap = g.cap ? g.cap * 2 : 256;
-        uint32_t *p = realloc(g.ids, cap * sizeof *p);
+    if (g_syms.n >= IDX_MAX) return;
+    if (g_syms.n == g_syms.cap) {
+        uint32_t cap = g_syms.cap ? g_syms.cap * 2 : 256;
+        uint32_t *p = realloc(g_syms.ids, cap * sizeof *p);
         if (!p) return;
-        g.ids = p;
-        g.cap = cap;
+        g_syms.ids = p;
+        g_syms.cap = cap;
     }
-    g.ids[g.n++] = id;
+    g_syms.ids[g_syms.n++] = id;
 }
 
 /* Brings the index up to the snapshot, a bounded step per frame. True while
@@ -87,18 +87,18 @@ static void index_push(uint32_t id)
 static bool index_update(const ViewCtx *vc)
 {
     uint32_t epoch = session_epoch(vc->session);
-    if (!g.epoch_known || epoch != g.epoch || vc->snap->modules < g.scanned) {
+    if (!g_syms.epoch_known || epoch != g_syms.epoch || vc->snap->modules < g_syms.scanned) {
         index_reset();
-        g.epoch = epoch;
-        g.epoch_known = true;
+        g_syms.epoch = epoch;
+        g_syms.epoch_known = true;
     }
     uint32_t end = vc->snap->modules;
-    if (end - g.scanned > IDX_PER_FRAME) end = g.scanned + IDX_PER_FRAME;
-    for (; g.scanned < end; g.scanned++) {
-        uint32_t id = session_module(vc->session, g.scanned)->sym;
+    if (end - g_syms.scanned > IDX_PER_FRAME) end = g_syms.scanned + IDX_PER_FRAME;
+    for (; g_syms.scanned < end; g_syms.scanned++) {
+        uint32_t id = session_module(vc->session, g_syms.scanned)->sym;
         if (id && !seen_test_set(id)) index_push(id);
     }
-    return g.scanned < vc->snap->modules;
+    return g_syms.scanned < vc->snap->modules;
 }
 
 /* ------------------------------------------------------------------ paths */
@@ -106,57 +106,57 @@ static bool index_update(const ViewCtx *vc)
 static void add_path(const char *text, bool screenshot)
 {
     char norm[SYM_PATH_LEN];
-    SymPathStatus s = sym_paths_add(&g.paths, text, norm, sizeof norm);
+    SymPathStatus s = sym_paths_add(&g_syms.paths, text, norm, sizeof norm);
     if (s != SYM_PATH_OK) {
-        snprintf(g.note, sizeof g.note, "%s", sym_path_status_text(s));
+        snprintf(g_syms.note, sizeof g_syms.note, "%s", sym_path_status_text(s));
         return;
     }
     if (!screenshot) {
         /* sym_paths_add refused a repeat, so 0 here means the resolver refused (out of memory or its list is full):
          * keep the two lists equal by not keeping the path */
-        if (g.symbols && !g.symbols->ops->add_search_path(g.symbols, norm)) {
-            sym_paths_remove(&g.paths, g.paths.count - 1);
-            snprintf(g.note, sizeof g.note, "The symbol reader could not take that path (its list is full or it is out of memory).");
+        if (g_syms.symbols && !g_syms.symbols->ops->add_search_path(g_syms.symbols, norm)) {
+            sym_paths_remove(&g_syms.paths, g_syms.paths.count - 1);
+            snprintf(g_syms.note, sizeof g_syms.note, "The symbol reader could not take that path (its list is full or it is out of memory).");
             return;
         }
-        if (!sym_paths_save(&g.paths)) snprintf(g.note, sizeof g.note, "Added, but the list could not be saved.");
-        else snprintf(g.note, sizeof g.note, "Added. Modules are being read again.");
+        if (!sym_paths_save(&g_syms.paths)) snprintf(g_syms.note, sizeof g_syms.note, "Added, but the list could not be saved.");
+        else snprintf(g_syms.note, sizeof g_syms.note, "Added. Modules are being read again.");
     } else {
-        snprintf(g.note, sizeof g.note, "Added.");
+        snprintf(g_syms.note, sizeof g_syms.note, "Added.");
     }
-    g.input[0] = 0;
+    g_syms.input[0] = 0;
 }
 
 static void remove_path(uint32_t i, bool screenshot)
 {
-    if (i >= g.paths.count) return;
+    if (i >= g_syms.paths.count) return;
     char p[SYM_PATH_LEN];
-    memcpy(p, g.paths.items[i], sizeof p);
-    sym_paths_remove(&g.paths, i);
+    memcpy(p, g_syms.paths.items[i], sizeof p);
+    sym_paths_remove(&g_syms.paths, i);
     if (!screenshot) {
-        if (g.symbols) g.symbols->ops->remove_search_path(g.symbols, p);
-        if (!sym_paths_save(&g.paths)) snprintf(g.note, sizeof g.note, "Removed, but the list could not be saved.");
-        else snprintf(g.note, sizeof g.note, "Removed. Modules are being read again.");
+        if (g_syms.symbols) g_syms.symbols->ops->remove_search_path(g_syms.symbols, p);
+        if (!sym_paths_save(&g_syms.paths)) snprintf(g_syms.note, sizeof g_syms.note, "Removed, but the list could not be saved.");
+        else snprintf(g_syms.note, sizeof g_syms.note, "Removed. Modules are being read again.");
     } else {
-        snprintf(g.note, sizeof g.note, "Removed.");
+        snprintf(g_syms.note, sizeof g_syms.note, "Removed.");
     }
 }
 
 void view_symbols_init(Symbols *symbols, bool screenshot)
 {
-    g.symbols = symbols;
-    memset(&g.paths, 0, sizeof g.paths);
+    g_syms.symbols = symbols;
+    memset(&g_syms.paths, 0, sizeof g_syms.paths);
     if (screenshot) { /* shown only: nothing is read, written or searched */
-        sym_paths_add(&g.paths, "/fixture/dsyms", NULL, 0);
-        sym_paths_add(&g.paths, "/fixture/build/Debug", NULL, 0);
+        sym_paths_add(&g_syms.paths, "/fixture/dsyms", NULL, 0);
+        sym_paths_add(&g_syms.paths, "/fixture/build/Debug", NULL, 0);
         return;
     }
-    if (sym_paths_load(&g.paths) && symbols) {
-        for (uint32_t i = 0; i < g.paths.count;) {
-            if (symbols->ops->add_search_path(symbols, g.paths.items[i])) { i++; continue; }
+    if (sym_paths_load(&g_syms.paths) && symbols) {
+        for (uint32_t i = 0; i < g_syms.paths.count;) {
+            if (symbols->ops->add_search_path(symbols, g_syms.paths.items[i])) { i++; continue; }
             /* refused: not searched, so not listed (the file keeps it until the next save drops it) */
-            sym_paths_remove(&g.paths, i);
-            snprintf(g.note, sizeof g.note, "A saved path could not be taken by the symbol reader and is not listed.");
+            sym_paths_remove(&g_syms.paths, i);
+            snprintf(g_syms.note, sizeof g_syms.note, "A saved path could not be taken by the symbol reader and is not listed.");
         }
     }
 }
@@ -192,7 +192,7 @@ void view_symbols_draw(ViewCtx *vc)
     if (!vc->stale && vc->snap) more = index_update(vc);
     else index_reset();
     if (more) cui_request_redraw(ui);
-    if (!g.symbols) g.symbols = vc->symbols;
+    if (!g_syms.symbols) g_syms.symbols = vc->symbols;
 
     cui_column(ui, .pad = 12, .gap = 8, .width = CUI_FILL, .height = CUI_FILL) {
 #ifdef _WIN32
@@ -205,25 +205,25 @@ void view_symbols_draw(ViewCtx *vc)
         char picked[SYM_PATH_LEN] = "";
         bool add = false;
         cui_row(ui, .gap = 6, .align = CUI_ALIGN_END, .width = CUI_FILL) {
-            cui_input(ui, "path", g.input, sizeof g.input, .label = "Folder", .placeholder = SYM_PLACEHOLDER,
+            cui_input(ui, "path", g_syms.input, sizeof g_syms.input, .label = "Folder", .placeholder = SYM_PLACEHOLDER,
                       .width = CUI_FILL, .clearable = true);
-            if (cui_button(ui, "Add", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLUS, .disabled = !g.input[0])) add = true;
+            if (cui_button(ui, "Add", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLUS, .disabled = !g_syms.input[0])) add = true;
             if (cui_button(ui, "Browse", .icon = CUI_ICON_FOLDER_OPEN, .tooltip = "Choose a folder",
                            .disabled = vc->screenshot)) {
                 cui_file_dialog_opts o = { .kind = CUI_FILE_FOLDER, .title = SYM_DIALOG_TITLE };
                 if (!cui_app_file_dialog(NULL, &o, picked, sizeof picked)) picked[0] = 0;
             }
         }
-        if (add) add_path(g.input, vc->screenshot);
+        if (add) add_path(g_syms.input, vc->screenshot);
         if (picked[0]) add_path(picked, vc->screenshot);
-        if (g.note[0]) cui_muted(ui, g.note);
+        if (g_syms.note[0]) cui_muted(ui, g_syms.note);
 
         int drop = -1;
-        if (g.paths.count == 0) cui_muted(ui, "No search paths added.");
-        for (uint32_t i = 0; i < g.paths.count; i++) {
+        if (g_syms.paths.count == 0) cui_muted(ui, "No search paths added.");
+        for (uint32_t i = 0; i < g_syms.paths.count; i++) {
             cui_push_id_int(ui, (int)i);
             cui_row(ui, .gap = 4, .align = CUI_ALIGN_CENTER, .width = CUI_FILL) {
-                cui_text(ui, g.paths.items[i], .nowrap = true, .width = CUI_FILL);
+                cui_text(ui, g_syms.paths.items[i], .nowrap = true, .width = CUI_FILL);
                 if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Remove this path")) drop = (int)i;
             }
             cui_pop_id(ui);
@@ -235,10 +235,10 @@ void view_symbols_draw(ViewCtx *vc)
             cui_heading(ui, "Modules", 4);
             char c[64];
             if (vc->stale) snprintf(c, sizeof c, "clearing");
-            else snprintf(c, sizeof c, "%u%s", (unsigned)g.n, more ? " so far" : "");
+            else snprintf(c, sizeof c, "%u%s", (unsigned)g_syms.n, more ? " so far" : "");
             cui_muted(ui, c);
         }
-        if (vc->stale || g.n == 0) {
+        if (vc->stale || g_syms.n == 0) {
             cui_muted(ui, vc->stale ? "Clearing the session." : "No modules in this session yet.");
         } else {
             static const cui_grid_column cols[] = {
@@ -247,10 +247,10 @@ void view_symbols_draw(ViewCtx *vc)
                 { SYM_LAST_COLUMN, 520, CUI_TEXT_LEFT, false, false, 1, false },
             };
             int first, last;
-            if (cui_data_grid_begin(ui, "modules", cols, 3, (int)g.n, &first, &last, .row_height = ROW_H, .striped = true)) {
-                for (int r = first; r < last && (uint32_t)r < g.n; r++) {
+            if (cui_data_grid_begin(ui, "modules", cols, 3, (int)g_syms.n, &first, &last, .row_height = ROW_H, .striped = true)) {
+                for (int r = first; r < last && (uint32_t)r < g_syms.n; r++) {
                     cui_data_grid_row(ui, r);
-                    module_row(vc, g.ids[r]);
+                    module_row(vc, g_syms.ids[r]);
                 }
                 cui_data_grid_end(ui);
             }

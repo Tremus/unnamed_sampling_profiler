@@ -65,18 +65,18 @@ typedef struct {
     uint32_t *chain;       /* scratch: CHAIN_MAX session nodes */
     AggSplice splice;
     AggRate   rate;
-} Index;
+} AsrcIndex;
 
 typedef struct {
     const Session         *s;
     const SessionSnapshot *upto;
     const AggResolver     *r;
     AggSource             *src;
-    Index                 *x;
+    AsrcIndex                 *x;
     uint32_t               rflags;
     bool                   stubs, hide, collapse, filtered;
     bool                   addressable; /* F is a real or inlined function (hits possible) */
-} Ctx;
+} AsrcCtx;
 
 /* One frame resolved per sample. */
 typedef struct {
@@ -92,7 +92,7 @@ static bool hit_eq(const void *ctx, uint32_t idx, const void *key)
     return ((const AggAddrHit *)seg_at(&src->hits, idx))->offset == *(const uint64_t *)key;
 }
 
-static uint32_t hit_get(Ctx *c, uint64_t off)
+static uint32_t hit_get(AsrcCtx *c, uint64_t off)
 {
     AggSource *src = c->src;
     Arena *a = &src->h.arena;
@@ -122,7 +122,7 @@ static uint32_t hit_get(Ctx *c, uint64_t off)
 
 /* ----------------------------------------------------------- resolution */
 
-static bool key_is_system(const Ctx *c, const AggFuncKey *k)
+static bool asrc_key_is_system(const AsrcCtx *c, const AggFuncKey *k)
 {
     return k->module && c->r->is_system &&
            !(k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED | AGG_FUNC_NO_MODULE)) &&
@@ -131,15 +131,15 @@ static bool key_is_system(const Ctx *c, const AggFuncKey *k)
 
 /* As aggregate_tree.c: whether the tree shows this key; *prev_sys is whether
  * the key outside it was a system frame, and becomes this key's. */
-static bool key_shown(const Ctx *c, const AggFuncKey *k, bool *prev_sys)
+static bool asrc_key_shown(const AsrcCtx *c, const AggFuncKey *k, bool *prev_sys)
 {
-    bool sys = (c->hide || c->collapse) && key_is_system(c, k);
+    bool sys = (c->hide || c->collapse) && asrc_key_is_system(c, k);
     bool shown = !(sys && (c->hide || *prev_sys));
     *prev_sys = sys;
     return shown;
 }
 
-static uint32_t key_bits(const Ctx *c, const AggFuncKey *k, bool shown)
+static uint32_t asrc_key_bits(const AsrcCtx *c, const AggFuncKey *k, bool shown)
 {
     const SessionQuery *q = &c->src->h.query;
     uint32_t b = 0;
@@ -157,7 +157,7 @@ static uint32_t key_bits(const Ctx *c, const AggFuncKey *k, bool shown)
 /* Keys of a frame, outermost first; raw is the key's start when nothing is
  * known. ask: call the resolver (a spliced lr with no module is not asked,
  * as in aggregate_tree.c). */
-static uint32_t resolve(const Ctx *c, const AggFrameRef *ref, uint32_t fl, AggFuncKey *out, uint64_t raw, bool ask)
+static uint32_t resolve(const AsrcCtx *c, const AggFrameRef *ref, uint32_t fl, AggFuncKey *out, uint64_t raw, bool ask)
 {
     memset(out, 0, AGG_KEYS_MAX * sizeof *out);
     uint32_t k = ask ? c->r->frames(c->r->ctx, ref, fl, out, AGG_KEYS_MAX) : 0;
@@ -171,7 +171,7 @@ static uint32_t resolve(const Ctx *c, const AggFrameRef *ref, uint32_t fl, AggFu
 }
 
 /* The hit offset of a frame that shows F. */
-static uint64_t frame_offset(const Ctx *c, const AggFrameRef *ref, uint32_t fl)
+static uint64_t frame_offset(const AsrcCtx *c, const AggFrameRef *ref, uint32_t fl)
 {
     uint64_t off = ref->offset;
     if (c->src->func.module != ref->module && c->r->image_offset)
@@ -184,12 +184,12 @@ static uint64_t frame_offset(const Ctx *c, const AggFrameRef *ref, uint32_t fl)
 /* Scans one frame's keys, outermost first: filter bits, the system run state,
  * whether F is shown, and *last: 1 when the innermost shown key is F, 0 when it
  * is another key, unchanged when no key is shown. */
-static bool scan_keys(const Ctx *c, const AggFuncKey *keys, uint32_t k, uint32_t *bits, bool *sys, int *last)
+static bool scan_keys(const AsrcCtx *c, const AggFuncKey *keys, uint32_t k, uint32_t *bits, bool *sys, int *last)
 {
     bool match = false;
     for (uint32_t i = 0; i < k; i++) {
-        bool shown = key_shown(c, &keys[i], sys);
-        *bits |= key_bits(c, &keys[i], shown);
+        bool shown = asrc_key_shown(c, &keys[i], sys);
+        *bits |= asrc_key_bits(c, &keys[i], shown);
         if (!shown)
             continue;
         bool f = memcmp(&keys[i], &c->src->func, sizeof keys[i]) == 0;
@@ -201,7 +201,7 @@ static bool scan_keys(const Ctx *c, const AggFuncKey *keys, uint32_t k, uint32_t
 
 /* The frame of one session node; false for a node with no module (its keys
  * are pseudo keys, filled into keys). */
-static bool node_frame(const Ctx *c, uint32_t snode, uint64_t time_ns, AggFrameRef *ref, uint32_t *fl,
+static bool node_frame(const AsrcCtx *c, uint32_t snode, uint64_t time_ns, AggFrameRef *ref, uint32_t *fl,
                        AggFuncKey *keys, uint32_t *k)
 {
     const SessionNode *n = session_node(c->s, snode);
@@ -231,9 +231,9 @@ static bool node_frame(const Ctx *c, uint32_t snode, uint64_t time_ns, AggFrameR
 }
 
 /* Fills the info of base and of every ancestor not yet known. */
-static void node_info(Ctx *c, uint32_t base, uint64_t time_ns)
+static void node_info(AsrcCtx *c, uint32_t base, uint64_t time_ns)
 {
-    Index *x = c->x;
+    AsrcIndex *x = c->x;
     uint32_t cnt = 0, u = base;
     while (u != SESSION_NONE && !(x->ninfo[u].bits & NODE_KNOWN)) {
         x->chain[cnt++] = u;
@@ -265,9 +265,9 @@ static void node_info(Ctx *c, uint32_t base, uint64_t time_ns)
     }
 }
 
-static bool ensure_ninfo(Ctx *c)
+static bool ensure_ninfo(AsrcCtx *c)
 {
-    Index *x = c->x;
+    AsrcIndex *x = c->x;
     uint32_t need = c->upto->nodes;
     if (need <= x->ncap)
         return true;
@@ -287,7 +287,7 @@ static bool ensure_ninfo(Ctx *c)
 
 /* ---------------------------------------------------------------- samples */
 
-static bool credit(Ctx *c, uint32_t hit, uint64_t w, bool self)
+static bool credit(AsrcCtx *c, uint32_t hit, uint64_t w, bool self)
 {
     if (hit == SESSION_NONE)
         return false;
@@ -305,7 +305,7 @@ static bool credit(Ctx *c, uint32_t hit, uint64_t w, bool self)
     return true;
 }
 
-static uint32_t node_hit(Ctx *c, uint32_t n)
+static uint32_t node_hit(AsrcCtx *c, uint32_t n)
 {
     NodeInfo *ni = &c->x->ninfo[n];
     if (ni->hit == SESSION_NONE)
@@ -313,9 +313,9 @@ static uint32_t node_hit(Ctx *c, uint32_t n)
     return ni->hit;
 }
 
-static void next_stamp(Ctx *c)
+static void next_stamp(AsrcCtx *c)
 {
-    Index *x = c->x;
+    AsrcIndex *x = c->x;
     if (++x->stamp == 0) { /* wrapped: forget every mark so no old one matches */
         for (uint32_t i = 0; i < x->stamps.pending; i++)
             *(uint32_t *)seg_at(&x->stamps, i) = 0;
@@ -323,7 +323,7 @@ static void next_stamp(Ctx *c)
     }
 }
 
-static bool thread_ok(const Ctx *c, uint32_t thread)
+static bool thread_ok(const AsrcCtx *c, uint32_t thread)
 {
     const SessionQuery *q = &c->src->h.query;
     if (thread >= c->upto->threads)
@@ -337,9 +337,9 @@ static bool thread_ok(const Ctx *c, uint32_t thread)
 }
 
 /* One sample. 1 added, 0 filtered, -1 no space. */
-static int add_sample(Ctx *c, uint32_t thread, uint32_t leaf, uint64_t lr, uint64_t time_ns, uint64_t w)
+static int add_sample(AsrcCtx *c, uint32_t thread, uint32_t leaf, uint64_t lr, uint64_t time_ns, uint64_t w)
 {
-    Index *x = c->x;
+    AsrcIndex *x = c->x;
     if (!thread_ok(c, thread) || leaf >= c->upto->nodes)
         return 0;
     AggFrameRef lref;
@@ -432,7 +432,7 @@ static int add_sample(Ctx *c, uint32_t thread, uint32_t leaf, uint64_t lr, uint6
 
 /* ------------------------------------------------------------- the fold */
 
-static AggStatus fold_cpu(Ctx *c, const AggCancel *cancel)
+static AggStatus fold_cpu(AsrcCtx *c, const AggCancel *cancel)
 {
     const Session *s = c->s;
     const SessionQuery *q = &c->src->h.query;
@@ -466,16 +466,16 @@ static AggStatus fold_cpu(Ctx *c, const AggCancel *cancel)
 
 static int wait_cb(void *ctx, const SessionWaitSample *w, uint64_t weight)
 {
-    Ctx *c = ctx;
+    AsrcCtx *c = ctx;
     return add_sample(c, w->thread, w->node, w->lr, w->time_ns, weight) < 0 ? -1 : 1;
 }
 
 AggStatus agg_source_fold(AggSource *src, const Session *s, const SessionSnapshot *upto,
                           const AggResolver *r, const AggCancel *cancel)
 {
-    Index *x = src->index;
+    AsrcIndex *x = src->index;
     const SessionQuery *q = &src->h.query;
-    Ctx c;
+    AsrcCtx c;
     memset(&c, 0, sizeof c);
     c.s = s;
     c.upto = upto;
@@ -530,7 +530,7 @@ AggSource *agg_source_create(const SessionQuery *q, uint64_t serial, const AggFu
     if (!q || !func || !arena_init(&a, AGG_ARENA_RESERVE))
         return NULL;
     AggSource *src = arena_push(&a, sizeof *src);
-    Index *x = src ? arena_push(&a, sizeof *x) : NULL;
+    AsrcIndex *x = src ? arena_push(&a, sizeof *x) : NULL;
     if (!x) {
         arena_release(&a);
         return NULL;

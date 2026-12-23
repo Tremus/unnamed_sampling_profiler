@@ -624,7 +624,7 @@ static bool build_lines(B *b, const Sec *sec, const CuInfo *cus, uint32_t ncu)
 
 /* ------------------------------------------------------------ finishing */
 
-static const DsymNode *node_at(const Dsym *d, uint64_t die_off)
+static const DsymNode *dsym_node_at(const Dsym *d, uint64_t die_off)
 {
     uint32_t lo = 0, hi = d->_nn;
     while (lo < hi) {
@@ -643,7 +643,7 @@ static const DsymNode *chain_find(const Dsym *d, const DsymNode *n, int what)
         if (what == 1 && n->name) return n;
         if (what == 2 && (n->flags & F_HAS_DECL_FILE)) return n;
         uint64_t next = n->origin ? n->origin : n->spec;
-        n = next ? node_at(d, next) : NULL;
+        n = next ? dsym_node_at(d, next) : NULL;
     }
     return NULL;
 }

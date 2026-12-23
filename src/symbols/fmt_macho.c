@@ -19,7 +19,7 @@
 #include "symbols/unwind.h"
 
 #define MAX_CACHES 16u
-#define PATH_CAP   4096
+#define FMACHO_PATH_CAP   4096
 
 typedef struct {
     uint8_t      uuid[16];
@@ -81,7 +81,7 @@ static const char *strip_us(const char *s, uint32_t *len)
     return s;
 }
 
-static const char *set_error(const ImgCtx *c, const char *a, const char *b)
+static const char *fmacho_set_error(const ImgCtx *c, const char *a, const char *b)
 {
     char buf[512];
     if (a && b) snprintf(buf, sizeof buf, "%s; %s", a, b);
@@ -182,7 +182,7 @@ static bool m_find_debug(void *st, const ImgCtx *ctx, const char *binary_path, c
     return u && find_dsym(ctx, binary_path && *binary_path ? binary_path : NULL, u, out, cap, sp) == DSYM_OK;
 }
 
-static bool has_suffix(const char *s, const char *suf)
+static bool fmacho_has_suffix(const char *s, const char *suf)
 {
     size_t n = strlen(s), m = strlen(suf);
     return n >= m && strcmp(s + n - m, suf) == 0;
@@ -191,7 +191,7 @@ static bool has_suffix(const char *s, const char *suf)
 /* false when the index is full */
 static bool idx_bundle(const ImgCtx *ctx, const char *bundle, const char *sp)
 {
-    char dir[PATH_CAP], path[PATH_CAP];
+    char dir[FMACHO_PATH_CAP], path[FMACHO_PATH_CAP];
     if (snprintf(dir, sizeof dir, "%s/Contents/Resources/DWARF", bundle) >= (int)sizeof dir) return true;
     OsDir *dp = NULL;
     if (os_dir_open(dir, &dp) != OS_OK) return true;
@@ -219,21 +219,21 @@ static bool idx_bundle(const ImgCtx *ctx, const char *bundle, const char *sp)
 static void m_index_search_path(void *st, const ImgCtx *ctx, const char *sp)
 {
     (void)st;
-    char p[PATH_CAP];
+    char p[FMACHO_PATH_CAP];
     size_t n = strlen(sp);
     while (n > 1 && sp[n - 1] == '/') n--;
     if (n >= sizeof p) return;
     memcpy(p, sp, n);
     p[n] = 0;
-    if (has_suffix(p, ".dSYM")) { idx_bundle(ctx, p, sp); return; }
+    if (fmacho_has_suffix(p, ".dSYM")) { idx_bundle(ctx, p, sp); return; }
     OsDir *dp = NULL;
     if (os_dir_open(p, &dp) != OS_OK) return;
     const char *name;
     int entries = 0;
     while (entries < 65536 && (name = os_dir_next(dp, NULL)) != NULL) {
         entries++;
-        char b[PATH_CAP];
-        if (!has_suffix(name, ".dSYM")) continue;
+        char b[FMACHO_PATH_CAP];
+        if (!fmacho_has_suffix(name, ".dSYM")) continue;
         if (snprintf(b, sizeof b, "%s/%s", p, name) >= (int)sizeof b) continue;
         if (!idx_bundle(ctx, b, sp)) break;
     }
@@ -466,7 +466,7 @@ static bool m_read_file(void *st, const ImgCtx *ctx, const ImgFileIn *in, ImgTab
     Dsym *d = NULL;
     if (have_uuid) {
         t->debug_key = uuid_id(uuid);
-        char found[PATH_CAP];
+        char found[FMACHO_PATH_CAP];
         const char *sp = NULL;
         DsymError fe = find_dsym(ctx, path, uuid, found, sizeof found, &sp);
         if (fe == DSYM_OK) {
@@ -505,7 +505,7 @@ static bool m_read_file(void *st, const ImgCtx *ctx, const ImgFileIn *in, ImgTab
         if (d->line_rows) t->mflags |= SYM_MODULE_HAS_LINES;
         if (d->inlined) t->mflags |= SYM_MODULE_HAS_INLINE;
     }
-    t->error = d ? ctx->empty : set_error(ctx, bin_err, dsym_err);
+    t->error = d ? ctx->empty : fmacho_set_error(ctx, bin_err, dsym_err);
     return t->error != NULL;
 }
 
@@ -520,7 +520,7 @@ static SharedCache *cache_get(MachoState *s, const ImgCtx *ctx, const uint8_t uu
     SharedCache *c = NULL;
     if (path && *path) shared_cache_open(&c, path, uuid);
     if (!c) {
-        char p[PATH_CAP];
+        char p[FMACHO_PATH_CAP];
         if (shared_cache_find(NULL, uuid, p, sizeof p) && shared_cache_open(&c, p, uuid) == SHARED_CACHE_OK &&
             learned)
             *learned = intern(ctx, p, strlen(p));

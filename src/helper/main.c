@@ -15,7 +15,8 @@
 #include "base/os_user.h"
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
-#include "capture/selftest.h"
+#include "helper/selfcheck.h"
+#include "helper/selftest.h"
 #include "helper/helper.h"
 #include "ipc/protocol.h"
 #include "ipc/transport.h"
@@ -157,21 +158,21 @@ int main(int argc, char **argv)
 #endif
 #if defined(__APPLE__) || defined(_WIN32)
     /* The selftest's workload: launched as the user by --selftest. */
-    if (argc >= 2 && !strcmp(argv[1], "--selftest-workload")) return backend_native_selftest_workload(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "--selftest-workload")) return helper_selftest_workload(argc - 2, argv + 2);
 #endif
 #ifdef _WIN32
     /* The selfcheck's burner child: started by --selfcheck, attached to. */
     if (argc == 4 && !strcmp(argv[1], "--selfcheck-burn")) {
         uint32_t ms, parent;
         if (!parse_id(argv[2], &ms) || ms > 600000 || !parse_id(argv[3], &parent)) return 2;
-        return backend_native_selfcheck_burn(ms, parent);
+        return helper_selfcheck_burn(ms, parent);
     }
 
 #endif
 
     for (int i = 1; i < argc; i++) {
 #if defined(__APPLE__) || defined(_WIN32)
-        if (!strcmp(argv[i], "--selfcheck")) return backend_native_selfcheck(); /* root, elevated */
+        if (!strcmp(argv[i], "--selfcheck")) return helper_selfcheck(); /* root, elevated */
 #endif
         if (!strcmp(argv[i], "--selftest")) selftest = true;
         else if (!strcmp(argv[i], "--fake")) fake = true;
@@ -220,7 +221,7 @@ int main(int argc, char **argv)
             return selftest_run(&env, NULL);
         }
 #if defined(__APPLE__) || defined(_WIN32)
-        return backend_native_selftest(&user); /* Windows too */
+        return helper_selftest(&user); /* Windows too */
 #else
         usage(argv[0]);
         return 2;

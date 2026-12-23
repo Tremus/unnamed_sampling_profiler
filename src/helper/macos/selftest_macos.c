@@ -2,7 +2,7 @@
  * selftest.h, and the workload it launches.
  *
  * The workload is built in: the helper launches its own executable as the
- * user with `--selftest-workload <mode> <ms>` (backend_native_selftest_workload,
+ * user with `--selftest-workload <mode> <ms>` (helper_selftest_workload,
  * dispatched by main before anything else; it never runs as root). Its
  * functions sit in sections of their own (__TEXT,__st_*), so the selftest
  * knows each one's range exactly from its own image: the target is the same
@@ -53,7 +53,7 @@
 
 #include "capture/backend.h"
 #include "capture/macos/macos_backend.h"
-#include "capture/selftest.h"
+#include "helper/selftest.h"
 
 #define HARDENED_NAME "profiler-selftest-hardened"
 
@@ -159,7 +159,7 @@ static int self_path(char *buf, size_t cap)
     return _NSGetExecutablePath(buf, &n) == 0 ? 0 : -1;
 }
 
-int backend_native_selftest_workload(int argc, char **argv)
+int helper_selftest_workload(int argc, char **argv)
 {
     if (argc != 2) return 2;
     char *end;
@@ -358,7 +358,7 @@ static bool own_shape(SelftestEnv *env)
 static volatile sig_atomic_t g_interrupted;
 static void on_int(int sig) { (void)sig; g_interrupted = 1; }
 
-int backend_native_selftest(const OsUser *user)
+int helper_selftest(const OsUser *user)
 {
     static MacEnv m;
     static SelftestEnv env;

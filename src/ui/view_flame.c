@@ -85,8 +85,8 @@ void view_flame_configure(bool screenshot, const char *mode)
     g_fl.mode = g_fl.cfg_mode;
 }
 
-static const AggTreeNode *tnode(const AggProfile *p, uint32_t i) { return (const AggTreeNode *)seg_at(&p->tree, i); }
-static const AggFunction *tfunc(const AggProfile *p, uint32_t i) { return (const AggFunction *)seg_at(&p->functions, i); }
+static const AggTreeNode *flame_tnode(const AggProfile *p, uint32_t i) { return (const AggTreeNode *)seg_at(&p->tree, i); }
+static const AggFunction *flame_tfunc(const AggProfile *p, uint32_t i) { return (const AggFunction *)seg_at(&p->functions, i); }
 
 /* Arrays of one count: boxes or refs, the cui spans and the name offsets. */
 static bool grow3(void **a, size_t ea, void **b, size_t eb, void **c, size_t ec, uint32_t *cap, uint32_t need)
@@ -107,21 +107,21 @@ static bool grow3(void **a, size_t ea, void **b, size_t eb, void **c, size_t ec,
 
 /* ------------------------------------------------------------ label cache */
 
-static uint64_t mix(uint64_t h, uint64_t v)
+static uint64_t flame_mix(uint64_t h, uint64_t v)
 {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     h *= 0xff51afd7ed558ccdull;
     return h ^ (h >> 32);
 }
 
-static uint64_t key_hash(const AggFuncKey *k)
+static uint64_t flame_key_hash(const AggFuncKey *k)
 {
-    uint64_t h = mix(0x1234567ull, k->flags);
-    h = mix(h, k->module);
-    h = mix(h, k->start);
-    h = mix(h, k->inl_line);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_name);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_file);
+    uint64_t h = flame_mix(0x1234567ull, k->flags);
+    h = flame_mix(h, k->module);
+    h = flame_mix(h, k->start);
+    h = flame_mix(h, k->inl_line);
+    h = flame_mix(h, (uint64_t)(uintptr_t)k->inl_name);
+    h = flame_mix(h, (uint64_t)(uintptr_t)k->inl_file);
     return h;
 }
 
@@ -171,16 +171,16 @@ static void state_reset(FlameState *s)
 /* ------------------------------------------------------------------ graph */
 
 typedef struct TreeCtx { const AggProfile *p; } TreeCtx;
-static const AggTreeNode *tree_at(const void *ctx, uint32_t n) { return tnode(((const TreeCtx *)ctx)->p, n); }
+static const AggTreeNode *tree_at(const void *ctx, uint32_t n) { return flame_tnode(((const TreeCtx *)ctx)->p, n); }
 static uint64_t tree_key_hash(const void *ctx, uint32_t n)
 {
     const AggProfile *p = ((const TreeCtx *)ctx)->p;
-    return key_hash(&tfunc(p, tnode(p, n)->func)->key);
+    return flame_key_hash(&flame_tfunc(p, flame_tnode(p, n)->func)->key);
 }
 
 static const AggFuncKey *box_key(const AggProfile *p, const FlameBox *b)
 {
-    return &tfunc(p, tnode(p, b->node)->func)->key;
+    return &flame_tfunc(p, flame_tnode(p, b->node)->func)->key;
 }
 
 static char g_line[320];
@@ -200,7 +200,7 @@ static void draw_graph(ViewCtx *vc, FlameState *s, const AggProfile *p)
 {
     cui_ctx *ui = vc->ui;
     ViewState *vs = vc->state;
-    uint64_t whole = tnode(p, 0)->total_ns;
+    uint64_t whole = flame_tnode(p, 0)->total_ns;
     if (seg_count(&p->tree) < 2 || whole == 0) {
         cui_text(ui, "No samples in this range.", .color = CUI_COLOR_TEXT_MUTED);
         return;
@@ -260,7 +260,7 @@ static void draw_graph(ViewCtx *vc, FlameState *s, const AggProfile *p)
     int show = r.hovered >= 0 && (uint32_t)r.hovered < n ? r.hovered : s->gsel;
     if (show >= 0 && (uint32_t)show < n) {
         const FlameBox *b = &s->boxes[show];
-        const AggTreeNode *tn = tnode(p, b->node);
+        const AggTreeNode *tn = flame_tnode(p, b->node);
         char name[320], tot[32], self[32];
         describe_key(vc, box_key(p, b), name, sizeof name);
         view_format_ns(tn->total_ns, tot, sizeof tot);
@@ -276,7 +276,7 @@ static void draw_graph(ViewCtx *vc, FlameState *s, const AggProfile *p)
         char tot[32];
         view_format_ns(whole, tot, sizeof tot);
         snprintf(g_line, sizeof g_line, "%s over %u samples%s. Click a box to select its function.", tot,
-                 (unsigned)tnode(p, 0)->total_samples, truncated ? "; narrow boxes are left out, zoom in for them" : "");
+                 (unsigned)flame_tnode(p, 0)->total_samples, truncated ? "; narrow boxes are left out, zoom in for them" : "");
     }
     cui_muted(ui, g_line);
 }
@@ -512,7 +512,7 @@ void view_flame_draw(ViewCtx *vc)
         const AggProfile *p = vc->profile;
         const AggFunction *best = NULL;
         for (uint32_t i = 0; i < seg_count(&p->functions); i++) {
-            const AggFunction *f = tfunc(p, i);
+            const AggFunction *f = flame_tfunc(p, i);
             if (f->key.flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED)) continue;
             if (!best || f->self_ns > best->self_ns) best = f;
         }

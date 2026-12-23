@@ -27,7 +27,7 @@ typedef struct CalleeState {
 
 static CalleeState g_cc = { .ratio = 0.5f, .cursor_up = -1, .cursor_down = -1 };
 
-static const AggFunction *tfunc(const AggProfile *p, uint32_t i) { return (const AggFunction *)seg_at(&p->functions, i); }
+static const AggFunction *cc_tfunc(const AggProfile *p, uint32_t i) { return (const AggFunction *)seg_at(&p->functions, i); }
 static const AggEdge *tedge(const AggProfile *p, uint32_t i) { return (const AggEdge *)seg_at(&p->edges, i); }
 
 static int edge_cmp(const void *pa, const void *pb)
@@ -40,7 +40,7 @@ static int edge_cmp(const void *pa, const void *pb)
 static uint32_t collect(const AggProfile *p, uint32_t f, bool callers, Edge **arr, uint32_t *cap)
 {
     uint32_t n = 0;
-    uint32_t e = callers ? tfunc(p, f)->first_caller : tfunc(p, f)->first_callee;
+    uint32_t e = callers ? cc_tfunc(p, f)->first_caller : cc_tfunc(p, f)->first_callee;
     for (; e != SESSION_NONE; e = callers ? tedge(p, e)->next_same_callee : tedge(p, e)->next_same_caller) {
         if (n == *cap) {
             uint32_t nc = *cap ? *cap * 2 : 64;
@@ -58,7 +58,7 @@ static uint32_t collect(const AggProfile *p, uint32_t f, bool callers, Edge **ar
 
 static bool selectable(const AggFuncKey *k) { return !(k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED)); }
 
-static void cell_time(cui_ctx *ui, uint64_t ns, uint64_t whole)
+static void cc_cell_time(cui_ctx *ui, uint64_t ns, uint64_t whole)
 {
     char t[32], b[64];
     view_format_ns(ns, t, sizeof t);
@@ -82,13 +82,13 @@ static void neighbours(ViewCtx *vc, const char *id, const AggProfile *p, const E
     if (!cui_data_grid_begin(ui, id, cols, 4, (int)n, &first, &last, .cursor = cursor, .row_height = 26, .striped = true))
         return;
     for (int r = first; r < last; r++) {
-        const AggFunction *f = tfunc(p, e[r].func);
+        const AggFunction *f = cc_tfunc(p, e[r].func);
         char name[200], mod[96], cnt[24];
         view_func_name(vc, &f->key, name, sizeof name);
         view_func_module(vc, &f->key, mod, sizeof mod);
         if (cui_data_grid_row(ui, r) && selectable(&f->key)) view_select(vc->state, &f->key);
         cui_data_grid_cell_text(ui, name);
-        cell_time(ui, e[r].ns, whole);
+        cc_cell_time(ui, e[r].ns, whole);
         snprintf(cnt, sizeof cnt, "%u", (unsigned)e[r].samples);
         cui_data_grid_cell_text(ui, cnt);
         cui_data_grid_cell_text(ui, mod);
@@ -114,11 +114,11 @@ void view_caller_callee_draw(ViewCtx *vc)
     if (vc->screenshot && !vs->has_selected) {
         uint32_t best = SESSION_NONE;
         for (uint32_t i = 0; i < fn_n; i++) {
-            const AggFunction *f = tfunc(p, i);
+            const AggFunction *f = cc_tfunc(p, i);
             if (!selectable(&f->key)) continue;
-            if (best == SESSION_NONE || f->self_ns > tfunc(p, best)->self_ns) best = i;
+            if (best == SESSION_NONE || f->self_ns > cc_tfunc(p, best)->self_ns) best = i;
         }
-        if (best != SESSION_NONE) view_select(vs, &tfunc(p, best)->key);
+        if (best != SESSION_NONE) view_select(vs, &cc_tfunc(p, best)->key);
     }
     if (!vs->has_selected) {
         view_placeholder(vc, "Caller/callee", "Select a function in the call tree or the function list.");
@@ -127,14 +127,14 @@ void view_caller_callee_draw(ViewCtx *vc)
 
     uint32_t sel = SESSION_NONE;   /* the selected function in this result, if the query still holds it */
     for (uint32_t i = 0; i < fn_n; i++)
-        if (memcmp(&tfunc(p, i)->key, &vs->selected, sizeof vs->selected) == 0) { sel = i; break; }
+        if (memcmp(&cc_tfunc(p, i)->key, &vs->selected, sizeof vs->selected) == 0) { sel = i; break; }
 
     char name[200], mod[96];
     if (sel == SESSION_NONE) {
         view_placeholder(vc, "Caller/callee", "The selected function has no samples in this range.");
         return;
     }
-    const AggFunction *f = tfunc(p, sel);
+    const AggFunction *f = cc_tfunc(p, sel);
     view_func_name(vc, &f->key, name, sizeof name);
     view_func_module(vc, &f->key, mod, sizeof mod);
     if (s->cursor_gen != vs->selection_gen) {

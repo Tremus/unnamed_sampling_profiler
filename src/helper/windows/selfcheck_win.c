@@ -38,6 +38,7 @@
 #include "capture/windows/etw_sys.h"
 #include "capture/windows/etw_types.h"
 #include "capture/windows/windows_backend.h"
+#include "helper/selfcheck.h"
 
 static volatile sig_atomic_t g_interrupted;
 static void on_int(int sig)
@@ -703,7 +704,7 @@ out:
 /* The burner the backend part attaches to: one thread on the CPU for ms, or
  * until the selfcheck (parent_pid) is gone, checked every 100 ms, so a
  * killed selfcheck leaves no burner behind. */
-int backend_native_selfcheck_burn(uint32_t ms, uint32_t parent_pid)
+int helper_selfcheck_burn(uint32_t ms, uint32_t parent_pid)
 {
     const EtwSys *sys = etw_sys_win32();
     uint64_t start = os_mono_ms(), end = start + ms, next = start + 100;
@@ -718,7 +719,7 @@ int backend_native_selfcheck_burn(uint32_t ms, uint32_t parent_pid)
     return 0;
 }
 
-int backend_native_selfcheck(void)
+int helper_selfcheck(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     const EtwSys *sys = etw_sys_win32();

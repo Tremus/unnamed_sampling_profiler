@@ -13,6 +13,7 @@
 #include "capture/macos/kd_session.h"
 #include "capture/macos/kd_sys.h"
 #include "capture/macos/macos_backend.h"
+#include "helper/selfcheck.h"
 
 static volatile sig_atomic_t g_interrupted;
 static void on_int(int sig) { (void)sig; g_interrupted = 1; }
@@ -255,7 +256,7 @@ static void check_backend(const KdSys *sys)
     say(after.nkdbufs == 0, "trace buffer released after the backend's stop");
 }
 
-int backend_native_selfcheck(void)
+int helper_selfcheck(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     int major = 0, minor = 0, patch = 0;

@@ -13,7 +13,7 @@
 #define MH_MAGIC_64        0xFEEDFACFu
 #define LC_SEGMENT_64      0x19u
 #define SECT_CODE_FLAGS    0x80000400u /* S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS */
-#define S_SYMBOL_STUBS     0x8u
+#define S_SYMBOL_STUBS     0x08u
 #define CPU_ARM64          0x0100000Cu
 #define CPU_X86_64         0x01000007u
 
@@ -29,9 +29,9 @@
 #define EPILOGUE_WINDOW    8u
 #define CFA_STACK          16u
 
-static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static uint16_t uw_rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t uw_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t uw_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 /* ------------------------------------------------------- Mach-O header */
 
@@ -40,24 +40,24 @@ bool unwind_image_from_header(UnwindImage *img, const uint8_t *text, uint64_t te
     memset(img, 0, sizeof *img);
     img->text = text;
     img->text_size = text_size;
-    if (!text || text_size < 32 || rd32(text) != MH_MAGIC_64) return false;
-    img->cputype = rd32(text + 4);
-    uint32_t ncmds = rd32(text + 16), szcmds = rd32(text + 20);
+    if (!text || text_size < 32 || uw_rd32(text) != MH_MAGIC_64) return false;
+    img->cputype = uw_rd32(text + 4);
+    uint32_t ncmds = uw_rd32(text + 16), szcmds = uw_rd32(text + 20);
     if (szcmds > text_size - 32) return false;
     const uint8_t *p = text + 32, *end = p + szcmds;
     for (uint32_t i = 0; i < ncmds; i++) {
         if ((size_t)(end - p) < 8) return false;
-        uint32_t cmd = rd32(p), sz = rd32(p + 4);
+        uint32_t cmd = uw_rd32(p), sz = uw_rd32(p + 4);
         if (sz < 8 || sz > (size_t)(end - p)) return false;
         if (cmd == LC_SEGMENT_64 && sz >= 72 && memcmp(p + 8, "__TEXT\0", 7) == 0) {
-            uint64_t vm = rd64(p + 24);
-            uint32_t ns = rd32(p + 64);
+            uint64_t vm = uw_rd64(p + 24);
+            uint32_t ns = uw_rd32(p + 64);
             if (ns > (sz - 72) / 80) return false;
             img->vmaddr = vm;
             for (uint32_t s = 0; s < ns; s++) {
                 const uint8_t *sp = p + 72 + (size_t)s * 80;
-                uint64_t a = rd64(sp + 32), size = rd64(sp + 40);
-                uint32_t flags = rd32(sp + 64);
+                uint64_t a = uw_rd64(sp + 32), size = uw_rd64(sp + 40);
+                uint32_t flags = uw_rd32(sp + 64);
                 if (a < vm || a - vm >= text_size) continue;
                 uint64_t off = a - vm;
                 if (size > text_size - off) size = text_size - off;
@@ -88,54 +88,54 @@ bool unwind_image_from_header(UnwindImage *img, const uint8_t *text, uint64_t te
 bool unwind_compact_find(const uint8_t *ui, uint64_t size, uint64_t offset, uint32_t *func,
                          uint32_t *encoding)
 {
-    if (!ui || size < 28 || offset > UINT32_MAX || rd32(ui) != 1) return false;
-    uint64_t ceo = rd32(ui + 4), cec = rd32(ui + 8), ieo = rd32(ui + 20), ic = rd32(ui + 24);
+    if (!ui || size < 28 || offset > UINT32_MAX || uw_rd32(ui) != 1) return false;
+    uint64_t ceo = uw_rd32(ui + 4), cec = uw_rd32(ui + 8), ieo = uw_rd32(ui + 20), ic = uw_rd32(ui + 24);
     if (ic < 2 || ieo > size || ic > (size - ieo) / 12) return false;
     if (ceo > size || cec > (size - ceo) / 4) return false;
     const uint8_t *idx = ui + ieo;
-    if (offset >= rd32(idx + (ic - 1) * 12)) return false; /* the sentinel ends the range */
+    if (offset >= uw_rd32(idx + (ic - 1) * 12)) return false; /* the sentinel ends the range */
     uint64_t lo = 0, hi = ic - 1;
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2;
-        if (rd32(idx + mid * 12) <= offset) lo = mid + 1; else hi = mid;
+        if (uw_rd32(idx + mid * 12) <= offset) lo = mid + 1; else hi = mid;
     }
     if (lo == 0) return false;
     const uint8_t *e = idx + (lo - 1) * 12;
-    uint32_t base = rd32(e);
-    uint64_t slo = rd32(e + 4);
+    uint32_t base = uw_rd32(e);
+    uint64_t slo = uw_rd32(e + 4);
     if (slo == 0 || slo > size || size - slo < 8) return false;
     const uint8_t *pg = ui + slo;
-    uint32_t kind = rd32(pg);
+    uint32_t kind = uw_rd32(pg);
     if (kind == 2) { /* UNWIND_SECOND_LEVEL_REGULAR: {functionOffset, encoding} */
-        uint64_t eo = rd16(pg + 4), ec = rd16(pg + 6);
+        uint64_t eo = uw_rd16(pg + 4), ec = uw_rd16(pg + 6);
         if (ec == 0 || eo > size - slo || ec > (size - slo - eo) / 8) return false;
         const uint8_t *en = pg + eo;
         uint64_t l = 0, h = ec;
         while (l < h) {
             uint64_t m = l + (h - l) / 2;
-            if (rd32(en + m * 8) <= offset) l = m + 1; else h = m;
+            if (uw_rd32(en + m * 8) <= offset) l = m + 1; else h = m;
         }
         if (l == 0) return false;
-        *func = rd32(en + (l - 1) * 8);
-        *encoding = rd32(en + (l - 1) * 8 + 4);
+        *func = uw_rd32(en + (l - 1) * 8);
+        *encoding = uw_rd32(en + (l - 1) * 8 + 4);
         return true;
     }
     if (kind == 3) { /* UNWIND_SECOND_LEVEL_COMPRESSED: offset 24 bits, encoding index 8 bits */
         if (size - slo < 12) return false;
-        uint64_t eo = rd16(pg + 4), ec = rd16(pg + 6), leo = rd16(pg + 8), lec = rd16(pg + 10);
+        uint64_t eo = uw_rd16(pg + 4), ec = uw_rd16(pg + 6), leo = uw_rd16(pg + 8), lec = uw_rd16(pg + 10);
         if (ec == 0 || eo > size - slo || ec > (size - slo - eo) / 4) return false;
         if (leo > size - slo || lec > (size - slo - leo) / 4) return false;
         const uint8_t *en = pg + eo;
         uint64_t l = 0, h = ec;
         while (l < h) {
             uint64_t m = l + (h - l) / 2;
-            if ((uint64_t)base + (rd32(en + m * 4) & 0xFFFFFFu) <= offset) l = m + 1; else h = m;
+            if ((uint64_t)base + (uw_rd32(en + m * 4) & 0xFFFFFFu) <= offset) l = m + 1; else h = m;
         }
         if (l == 0) return false;
-        uint32_t w = rd32(en + (l - 1) * 4);
+        uint32_t w = uw_rd32(en + (l - 1) * 4);
         uint32_t ei = w >> 24;
-        if (ei < cec) *encoding = rd32(ui + ceo + (uint64_t)ei * 4);
-        else if (ei - cec < lec) *encoding = rd32(pg + leo + (uint64_t)(ei - cec) * 4);
+        if (ei < cec) *encoding = uw_rd32(ui + ceo + (uint64_t)ei * 4);
+        else if (ei - cec < lec) *encoding = uw_rd32(pg + leo + (uint64_t)(ei - cec) * 4);
         else return false;
         *func = base + (w & 0xFFFFFFu);
         return true;
@@ -177,7 +177,7 @@ static void emit(Em *e, uint64_t off, uint32_t state)
 static bool insn(const UnwindImage *im, uint64_t off, uint32_t *i)
 {
     if (off > im->text_size || im->text_size - off < 4) return false;
-    *i = rd32(im->text + off);
+    *i = uw_rd32(im->text + off);
     return true;
 }
 
@@ -219,23 +219,23 @@ typedef struct {
     const uint8_t *b;
     uint64_t       pos, end;
     bool           bad;
-} Rd;
+} UwRd;
 
-static uint8_t r8(Rd *r)
+static uint8_t r8(UwRd *r)
 {
     if (r->pos >= r->end) { r->bad = true; return 0; }
     return r->b[r->pos++];
 }
 
-static uint64_t rn(Rd *r, unsigned n)
+static uint64_t rn(UwRd *r, unsigned n)
 {
     if (r->pos > r->end || r->end - r->pos < n) { r->bad = true; r->pos = r->end; return 0; }
-    uint64_t v = n == 2 ? rd16(r->b + r->pos) : n == 4 ? rd32(r->b + r->pos) : rd64(r->b + r->pos);
+    uint64_t v = n == 2 ? uw_rd16(r->b + r->pos) : n == 4 ? uw_rd32(r->b + r->pos) : uw_rd64(r->b + r->pos);
     r->pos += n;
     return v;
 }
 
-static uint64_t uleb(Rd *r)
+static uint64_t uleb(UwRd *r)
 {
     uint64_t v = 0;
     for (unsigned sh = 0; sh < 64; sh += 7) {
@@ -248,7 +248,7 @@ static uint64_t uleb(Rd *r)
     return 0;
 }
 
-static int64_t sleb(Rd *r)
+static int64_t sleb(UwRd *r)
 {
     uint64_t v = 0;
     unsigned sh = 0;
@@ -264,7 +264,7 @@ static int64_t sleb(Rd *r)
     return (int64_t)v;
 }
 
-static void skip(Rd *r, uint64_t n)
+static void skip(UwRd *r, uint64_t n)
 {
     if (n > r->end - r->pos) { r->bad = true; r->pos = r->end; return; }
     r->pos += n;
@@ -274,7 +274,7 @@ static void skip(Rd *r, uint64_t n)
 #define PE_PCREL  0x10u
 
 /* A DW_EH_PE-encoded value. address: apply pcrel / absolute -> image offset. */
-static uint64_t rptr(Rd *r, uint8_t enc, bool address, uint64_t vmaddr)
+static uint64_t rptr(UwRd *r, uint8_t enc, bool address, uint64_t vmaddr)
 {
     if (enc == PE_OMIT) { r->bad = true; return 0; }
     uint64_t field = r->pos, v;
@@ -332,7 +332,7 @@ static void set_rule(Cfa *c, uint64_t reg, uint8_t rule)
 /* Run CFA instructions [r->pos, r->end). With em, emits one run per row,
  * clipped to [s, e); *loc is the row's start. False on anything not
  * understood. */
-static bool cfa_run(const UnwindImage *im, const Cie *cie, Rd *r, Cfa *st, const Cfa *init, uint64_t *loc,
+static bool cfa_run(const UnwindImage *im, const Cie *cie, UwRd *r, Cfa *st, const Cfa *init, uint64_t *loc,
                     Em *em, uint64_t s, uint64_t e)
 {
     Cfa stack[CFA_STACK];
@@ -400,7 +400,7 @@ static bool cfa_run(const UnwindImage *im, const Cie *cie, Rd *r, Cfa *st, const
 static bool cie_parse(const UnwindImage *im, uint64_t pos, Cie *c)
 {
     uint64_t eh_end = im->eh_off + im->eh_size;
-    Rd r = { im->text, pos, eh_end, false };
+    UwRd r = { im->text, pos, eh_end, false };
     uint64_t len = rn(&r, 4);
     if (len == 0xFFFFFFFFu) len = rn(&r, 8);
     if (r.bad || len < 4 || len > eh_end - r.pos) return false;
@@ -456,7 +456,7 @@ static bool arm64_dwarf(const UnwindImage *im, Em *em, uint64_t s, uint64_t e, u
 {
     if (!im->eh_size || fde_off >= im->eh_size) return false;
     uint64_t eh_end = im->eh_off + im->eh_size;
-    Rd r = { im->text, im->eh_off + fde_off, eh_end, false };
+    UwRd r = { im->text, im->eh_off + fde_off, eh_end, false };
     uint64_t len = rn(&r, 4);
     if (len == 0xFFFFFFFFu) len = rn(&r, 8);
     if (r.bad || len < 8 || len > eh_end - r.pos) return false;
@@ -475,11 +475,11 @@ static bool arm64_dwarf(const UnwindImage *im, Em *em, uint64_t s, uint64_t e, u
     for (int pass = 0; pass < 2; pass++) {
         Em *out = pass ? em : NULL;
         Cfa init = { 31, 0, 0, RULE_SAME }, st;
-        Rd ci = { im->text, cie.init_pos, cie.init_end, false };
+        UwRd ci = { im->text, cie.init_pos, cie.init_end, false };
         uint64_t loc = begin;
         if (!cfa_run(im, &cie, &ci, &init, &init, &loc, NULL, s, e) || loc != begin) return false;
         st = init;
-        Rd fi = { im->text, r.pos, r.end, false };
+        UwRd fi = { im->text, r.pos, r.end, false };
         if (!cfa_run(im, &cie, &fi, &st, &init, &loc, out, s, e)) return false;
         if (out) {
             if (loc < e) emit(out, loc < s ? s : loc, cfa_state(&st));

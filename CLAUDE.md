@@ -24,14 +24,13 @@ Binaries land in `build/`: `profiler` (GUI), `profiler-helper` (root or elevated
 ## Layout
 
 - `src/base/` arenas, strings, shared utilities
-- `src/capture/<os>/` capture backends; the only place kperf, kdebug, ETW or perf types may appear
+- `src/capture/<os>/` capture backends
 - `src/helper/` the privileged capture helper
 - `src/ipc/` event stream and commands between helper and GUI
 - `src/session/` session data and aggregation
 - `src/symbols/` symbolication
 - `src/ui/` the GUI (entry point `main.c`) and its views, on CUI
-- `tests/` `prof_tests`, run by ctest; `tests/capture/<os>/` holds the tests that name a backend's
-  platform types
+- `tests/` `prof_tests`, run by ctest; `tests/capture/<os>/` holds each backend's tests
 - `tools/spike/` the throwaway kperf and ETW spikes and probes
 - `modules/CUI/` UI library submodule
 
@@ -40,8 +39,11 @@ Binaries land in `build/`: `profiler` (GUI), `profiler-helper` (root or elevated
 - C99, no C++. Match the style of the surrounding code.
 - Session data (samples, frames, events, aggregates) lives in reserve/commit arenas, never in
   malloc/realloc-grown arrays.
-- No platform types above the backend: nothing outside `src/capture/<os>/` and its tests in
-  `tests/capture/<os>/` includes or mentions kperf, kdebug, ETW or perf types.
+- `src/base`, `src/ipc`, `src/symbols`, `src/session` and `src/ui` are unity builds: each folder's
+  `_unity.c` includes its `.c` files and is one static library (`prof_os`, `prof_ipc`,
+  `prof_symbols`, `prof_session`, `prof_ui`). A new `.c` file there goes in `_unity.c`, not
+  `CMakeLists.txt`, and its file-local names (statics, macros, types, enumerators) must not clash
+  with any other file in the folder.
 - Never edit `modules/CUI`. If CUI lacks something, report it.
 - Root is needed only by the helper; the GUI runs unprivileged. The target program is never modified.
 - If a change alters behaviour described in a header comment or a `docs/research/` report, update that

@@ -130,7 +130,7 @@ static void label_for(const ViewCtx *vc, int kind, uint32_t id, char *buf, size_
     }
 }
 
-static bool contains_nocase(const char *h, const char *needle)
+static bool fbar_contains_nocase(const char *h, const char *needle)
 {
     size_t nl = strlen(needle);
     if (!nl) return true;
@@ -144,7 +144,7 @@ static bool contains_nocase(const char *h, const char *needle)
 
 /* The ids the picker offers, filtered by its text. External threads and
  * processes (seen only as wakers) have no samples and are not offered. */
-static uint32_t collect(const ViewCtx *vc, int kind, PickScratch *sc, const char *text)
+static uint32_t fbar_collect(const ViewCtx *vc, int kind, PickScratch *sc, const char *text)
 {
     const Session *s = vc->session;
     uint32_t n = 0, total = 0;
@@ -168,7 +168,7 @@ static uint32_t collect(const ViewCtx *vc, int kind, PickScratch *sc, const char
         if (kind == PICK_PROCESSES && (session_process(s, id)->flags & SESSION_PROC_EXTERNAL)) continue;
         if (text[0]) {
             label_for(vc, kind, id, label, sizeof label);
-            if (!contains_nocase(label, text)) continue;
+            if (!fbar_contains_nocase(label, text)) continue;
         }
         sc->shown[n++] = id;
     }
@@ -192,7 +192,7 @@ static void picker(ViewCtx *vc, int kind)
 
     cui_popover(ui, k_pick_ids[kind], .placement = CUI_PLACE_BOTTOM_START, .width = 340) {
         cui_search(ui, "pick-text", g_pick_text[kind], sizeof g_pick_text[kind], .placeholder = "Search");
-        uint32_t shown = vc->stale ? 0 : collect(vc, kind, &g_scratch[kind], g_pick_text[kind]);
+        uint32_t shown = vc->stale ? 0 : fbar_collect(vc, kind, &g_scratch[kind], g_pick_text[kind]);
         if (shown == 0) {
             cui_text(ui, vc->stale ? "Clearing." : "Nothing to choose yet.", .color = CUI_COLOR_TEXT_MUTED);
         } else {

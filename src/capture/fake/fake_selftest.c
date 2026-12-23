@@ -6,7 +6,7 @@
 
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
-#include "capture/selftest.h"
+#include "helper/selftest.h"
 
 static StLeaf fake_leaf(void *ctx, uint64_t addr)
 {

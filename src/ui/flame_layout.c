@@ -23,11 +23,11 @@ void flame_visible_range(double a, double b, uint64_t whole, uint64_t *vs, uint6
     *ve = (uint64_t)hi;
 }
 
-typedef struct Sib { uint64_t total; uint32_t node; } Sib;
+typedef struct FlSib { uint64_t total; uint32_t node; } FlSib;
 
 static int sib_cmp(const void *a, const void *b)
 {
-    const Sib *x = a, *y = b;
+    const FlSib *x = a, *y = b;
     if (x->total != y->total) return x->total > y->total ? -1 : 1;
     return x->node < y->node ? -1 : x->node > y->node;
 }
@@ -38,7 +38,7 @@ uint32_t flame_graph_layout(const FlameTree *t, uint64_t min_ns, uint64_t vis_st
     uint32_t n = 0, head = 0;
     *truncated = 0;
     if (min_ns == 0) min_ns = 1;   /* a zero-width box is never drawn */
-    Sib *sib = NULL;
+    FlSib *sib = NULL;
     uint32_t sib_cap = 0;
     /* The queue is out itself: box head's children are appended behind. The root
      * is not a box; it is handled as a pseudo parent at position -1. */
@@ -58,7 +58,7 @@ uint32_t flame_graph_layout(const FlameTree *t, uint64_t min_ns, uint64_t vis_st
         for (uint32_t c = t->at(t->ctx, parent)->first_child; c != SESSION_NONE; c = t->at(t->ctx, c)->next_sibling) {
             if (k == sib_cap) {
                 uint32_t nc = sib_cap ? sib_cap * 2 : 64;
-                Sib *s2 = realloc(sib, (size_t)nc * sizeof *s2);
+                FlSib *s2 = realloc(sib, (size_t)nc * sizeof *s2);
                 if (!s2) { *truncated = 1; break; }
                 sib = s2;
                 sib_cap = nc;

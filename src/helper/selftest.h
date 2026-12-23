@@ -1,11 +1,12 @@
-#ifndef CAPTURE_SELFTEST_H
-#define CAPTURE_SELFTEST_H
+#ifndef HELPER_SELFTEST_H
+#define HELPER_SELFTEST_H
 
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
+#include "base/os_user.h"
 #include "capture/backend.h"
 
 /* `profiler-helper --selftest`: the
@@ -14,7 +15,7 @@
  * tools/spike/target.c) and checks what the spike checked, printing
  * PASS, FAIL or SKIP per claim. Platform-neutral: a SelftestEnv supplies the
  * backend, the workload and how to recognise its functions. The native env is
- * backend_native_selftest (src/capture/<os>/), the synthetic one
+ * helper_selftest (src/helper/<os>/), the synthetic one
  * fake_selftest (src/capture/fake/fake_selftest.c).
  *
  * The workload. Three threads. The main thread burns CPU in burn_sin and
@@ -200,5 +201,22 @@ int selftest_run(const SelftestEnv *env, SelftestResult *res);
 /* The synthetic env over backend_create_fake (src/capture/fake/fake_selftest.c):
  * no root, no OS. Fills *env; out is where the report goes. */
 void fake_selftest_env(SelftestEnv *env, FILE *out);
+
+/* `profiler-helper --selftest` (root, or elevated on Windows): selftest_run
+ * against the real backend: launches a built-in workload of known shape as
+ * user (the invoking user, never root or elevated), captures it and prints
+ * PASS, FAIL or SKIP per claim (above) with the OS version; then attaches
+ * to a running workload (macOS: one that refuses debuggers). On Windows user
+ * is only compared with the launch parent, an unelevated explorer.exe of the
+ * same account. Returns 0 when no claim failed, 1 when one
+ * did, 2 when not root or not elevated, 3 when another tool holds the trace
+ * session. Defined in src/helper/<os>/ (macos/selftest_macos.c,
+ * windows/selftest_windows.c). */
+int helper_selftest(const OsUser *user);
+
+/* The selftest's workload: `profiler-helper --selftest-workload <mode> <ms>`,
+ * argv being mode and ms. Runs as the user (refuses root, and elevation on
+ * Windows), never returns on success. Defined beside helper_selftest. */
+int helper_selftest_workload(int argc, char **argv);
 
 #endif

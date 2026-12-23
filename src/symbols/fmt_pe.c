@@ -63,7 +63,7 @@ typedef struct {
 
 /* ------------------------------------------------------------- identity */
 
-static uint32_t rd32(const uint8_t *p)
+static uint32_t fpe_rd32(const uint8_t *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
@@ -95,14 +95,14 @@ static ImgId pdb_key(const uint8_t guid[16], uint32_t age)
     return id;
 }
 
-static const char *intern(const ImgCtx *c, const char *s, size_t len) { return c->intern(c->user, s, len); }
+static const char *fpe_intern(const ImgCtx *c, const char *s, size_t len) { return c->intern(c->user, s, len); }
 
 static const char *set_error(const ImgCtx *c, const char *a, const char *b)
 {
     char buf[512];
     if (a && b) snprintf(buf, sizeof buf, "%s; %s", a, b);
     else snprintf(buf, sizeof buf, "%s", a ? a : b ? b : "");
-    return intern(c, buf, strlen(buf));
+    return fpe_intern(c, buf, strlen(buf));
 }
 
 static bool p_probe(const uint8_t *h, size_t n)
@@ -152,19 +152,19 @@ static void pdb_close_cb(void *dbg) { pdb_close(dbg); }
 
 static const ImgDebugOps g_pdb_ops = { pdb_lookup_cb, pdb_close_cb };
 
-/* Every string a lookup returns must be interned (the resolver reads its length from the intern
+/* Every string a lookup returns must be interned (the resolver reads its length from the fpe_intern
  * header), so the Pdb's pointers are replaced by the interned copies. A site with no name gets
  * "<inlined 0x<ipi id>>": distinct inlinees stay distinct functions. False when out of memory. */
 static bool intern_pdb(const ImgCtx *ctx, Pdb *p)
 {
     for (uint32_t i = 0; i < p->nfuncs; i++) {
-        const char *s = intern(ctx, p->funcs[i].name, strlen(p->funcs[i].name));
+        const char *s = fpe_intern(ctx, p->funcs[i].name, strlen(p->funcs[i].name));
         if (!s) return false;
         p->funcs[i].name = s;
     }
     for (uint32_t i = 0; i < p->nfiles; i++) {
         if (!p->files[i]) continue;
-        const char *s = intern(ctx, p->files[i], strlen(p->files[i]));
+        const char *s = fpe_intern(ctx, p->files[i], strlen(p->files[i]));
         if (!s) return false;
         p->files[i] = s;
     }
@@ -179,7 +179,7 @@ static bool intern_pdb(const ImgCtx *ctx, Pdb *p)
             len = (size_t)snprintf(buf, sizeof buf, "<inlined 0x%x>", (unsigned)s->inlinee);
             nm = buf;
         }
-        s->name = intern(ctx, nm, len);
+        s->name = fpe_intern(ctx, nm, len);
         if (!s->name) return false;
     }
     return true;
@@ -211,7 +211,7 @@ static bool key_ok(const char *path, const ImgId *key)
     uint8_t g[16];
     uint32_t age;
     if (pdb_read_key(path, g, &age) != PDB_OK) return false;
-    return age == rd32(key->b + 16) && memcmp(g, key->b, 16) == 0;
+    return age == fpe_rd32(key->b + 16) && memcmp(g, key->b, 16) == 0;
 }
 
 static bool try_path(const char *path, const ImgId *key, char *out, size_t cap)
@@ -234,7 +234,7 @@ static void store_dir_name(const ImgId *key, char *out, size_t cap)
         g[2 * i + 1] = hx[key->b[order[i]] & 15];
     }
     g[32] = 0;
-    snprintf(out, cap, "%s%X", g, (unsigned)rd32(key->b + 16));
+    snprintf(out, cap, "%s%X", g, (unsigned)fpe_rd32(key->b + 16));
 }
 
 static bool join3(char *out, size_t cap, const char *dir, const char *a, const char *b, const char *c)
@@ -468,7 +468,7 @@ bool pe_build_funcs(const ImgCtx *ctx, ImgTables *t, const Pe *pe, const Pdb *pd
         const PeFunc *pf = pe_func_find(pe, rva);
         if (pf && pf->begin == rva && pf->owner == rva) o->size = pf->end - pf->begin;
         if (cand[i].exp >= 0 && pe->exports[cand[i].exp].name) {
-            o->name = intern(ctx, pe->exports[cand[i].exp].name, pe->exports[cand[i].exp].name_len);
+            o->name = fpe_intern(ctx, pe->exports[cand[i].exp].name, pe->exports[cand[i].exp].name_len);
             (*named)++;
         } else {
             o->name = ctx->intern_synthetic(ctx->user, mname, rva);
@@ -490,7 +490,7 @@ static int exp_cmp(const void *x, const void *y)
     return a->name_len < b->name_len ? -1 : a->name_len > b->name_len;
 }
 
-static const char *copy_str(Arena *a, const char *s, uint32_t len)
+static const char *fpe_copy_str(Arena *a, const char *s, uint32_t len)
 {
     char *d = arena_push(a, (size_t)len + 1);
     if (!d) return NULL;
@@ -516,7 +516,7 @@ static bool build_exports(ImgTables *t, const Pe *pe)
         if (!x->name) continue;
         PeExp *o = &pd->e[pd->n++];
         memset(o, 0, sizeof *o);
-        o->name = copy_str(&t->arena, x->name, x->name_len);
+        o->name = fpe_copy_str(&t->arena, x->name, x->name_len);
         o->name_len = x->name_len;
         if (!o->name) return false;
         if (x->forwarder) {
@@ -527,8 +527,8 @@ static bool build_exports(ImgTables *t, const Pe *pe)
                 o->kind = IMG_EXPORT_REEXPORT;
                 o->fwd_lib_len = (uint32_t)(dot - x->forwarder);
                 o->fwd_name_len = x->forwarder_len - o->fwd_lib_len - 1;
-                o->fwd_lib = copy_str(&t->arena, x->forwarder, o->fwd_lib_len);
-                o->fwd_name = copy_str(&t->arena, dot + 1, o->fwd_name_len);
+                o->fwd_lib = fpe_copy_str(&t->arena, x->forwarder, o->fwd_lib_len);
+                o->fwd_name = fpe_copy_str(&t->arena, dot + 1, o->fwd_name_len);
                 if (!o->fwd_lib || !o->fwd_name) return false;
             }
         } else if (x->rva && exec_rva(pe, x->rva)) {
@@ -549,7 +549,7 @@ static bool p_read_file(void *st, const ImgCtx *ctx, const ImgFileIn *in, ImgTab
     const char *path = in->path;
     t->source = SYM_SOURCE_NONE;
     if (!*path) {
-        t->error = intern(ctx, "path unknown", 12);
+        t->error = fpe_intern(ctx, "path unknown", 12);
         return t->error != NULL;
     }
     Pe pe;
@@ -563,7 +563,7 @@ static bool p_read_file(void *st, const ImgCtx *ctx, const ImgFileIn *in, ImgTab
     if (in->expect && in->expect->kind == IMG_ID_PE && !img_id_equal(in->expect, &id)) {
         /* rebuilt since it was registered; its PDB is not known from here, so nothing is read */
         t->mflags |= SYM_MODULE_FILE_CHANGED;
-        t->error = intern(ctx, "the file is from a different build (time stamp or size mismatch)", 63);
+        t->error = fpe_intern(ctx, "the file is from a different build (time stamp or size mismatch)", 63);
         pe_close(&pe);
         return t->error != NULL;
     }
@@ -575,7 +575,7 @@ static bool p_read_file(void *st, const ImgCtx *ctx, const ImgFileIn *in, ImgTab
     if (pe.has_codeview) {
         key = pdb_key(pe.guid, pe.age);
         if (pe.pdb_path_len) {
-            dname = intern(ctx, pe.pdb_path, pe.pdb_path_len);
+            dname = fpe_intern(ctx, pe.pdb_path, pe.pdb_path_len);
             if (!dname) { pe_close(&pe); return false; }
         }
     }
@@ -600,7 +600,7 @@ static bool p_read_file(void *st, const ImgCtx *ctx, const ImgFileIn *in, ImgTab
                 pdb = np;
                 t->debug_ops = &g_pdb_ops;
                 t->debug = np;
-                t->debug_path = intern(ctx, found, strlen(found));
+                t->debug_path = fpe_intern(ctx, found, strlen(found));
                 t->debug_sp = sp;
                 if (!t->debug_path) { pe_close(&pe); return false; }   /* tables_free closes the Pdb */
             } else {
@@ -617,7 +617,7 @@ static bool p_read_file(void *st, const ImgCtx *ctx, const ImgFileIn *in, ImgTab
     bool ok = pe_build_funcs(ctx, t, &pe, pdb, in->name, &named);
     if (ok) {
         const char *bn = base_of(path);
-        t->install_name = intern(ctx, bn, strlen(bn));
+        t->install_name = fpe_intern(ctx, bn, strlen(bn));
         ok = t->install_name != NULL && build_exports(t, &pe);
     }
     if (ok && !(pe.characteristics & PE_DLL)) t->flags |= IMG_TABLES_EXECUTABLE;

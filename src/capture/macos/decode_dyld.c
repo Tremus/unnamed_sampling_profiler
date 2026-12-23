@@ -24,9 +24,9 @@ struct DMod {
     /* the EventModule as sent, h.size bytes */
 };
 
-typedef struct DProc DProc;
-struct DProc {
-    DProc   *next;
+typedef struct DyldProc DyldProc;
+struct DyldProc {
+    DyldProc *next;
     uint32_t pid;
     bool     holding;      /* an exec hold not yet filled */
     bool     expect_dyld;  /* the in-cache dyld's MAP comes next */
@@ -60,7 +60,7 @@ struct DyldState {
     DyldStats  stats;
     uint32_t   epoch;
     DTid     **tids;
-    DProc    **procs;
+    DyldProc **procs;
     DMod      *free_mods[MOD_CLASSES];
 };
 
@@ -86,13 +86,13 @@ static DTid *tid_get(DyldState *s, uint64_t tid)
     return t;
 }
 
-static DProc *proc_get(DyldState *s, uint32_t pid, bool create)
+static DyldProc *dyld_proc_get(DyldState *s, uint32_t pid, bool create)
 {
-    DProc **b = &s->procs[hash64(pid, PID_BUCKETS)];
-    for (DProc *p = *b; p; p = p->next)
+    DyldProc **b = &s->procs[hash64(pid, PID_BUCKETS)];
+    for (DyldProc *p = *b; p; p = p->next)
         if (p->pid == pid) return p;
     if (!create) return NULL;
-    DProc *p = arena_push(s->arena, sizeof *p);
+    DyldProc *p = arena_push(s->arena, sizeof *p);
     if (!p) return NULL;
     memset(p, 0, sizeof *p);
     p->pid = pid;
@@ -102,7 +102,7 @@ static DProc *proc_get(DyldState *s, uint32_t pid, bool create)
     return p;
 }
 
-static void mods_clear(DyldState *s, DProc *p)
+static void mods_clear(DyldState *s, DyldProc *p)
 {
     while (p->mods) {
         DMod *m = p->mods;
@@ -114,11 +114,11 @@ static void mods_clear(DyldState *s, DProc *p)
 }
 
 /* Forget everything about the process (exec, or a fork reusing the pid). */
-static void proc_reset(DyldState *s, DProc *p, const DyldOut *out)
+static void proc_reset(DyldState *s, DyldProc *p, const DyldOut *out)
 {
     if (p->holding) out->fill(out->ctx, p->hold, NULL);
     mods_clear(s, p);
-    DProc *next = p->next;
+    DyldProc *next = p->next;
     uint32_t pid = p->pid;
     memset(p, 0, sizeof *p);
     p->next = next;
@@ -131,7 +131,7 @@ static EventModule *mod_rec(DMod *m)
     return (EventModule *)(void *)(m + 1);
 }
 
-static void mods_add(DyldState *s, DProc *p, const EventModule *e, bool unloadable)
+static void mods_add(DyldState *s, DyldProc *p, const EventModule *e, bool unloadable)
 {
     size_t need = sizeof(DMod) + e->h.size;
     uint32_t cls = 0;
@@ -150,7 +150,7 @@ static void mods_add(DyldState *s, DProc *p, const EventModule *e, bool unloadab
 }
 
 /* Remove the loaded, unloadable image at base; false when there is none. */
-static bool mods_remove(DyldState *s, DProc *p, uint64_t base)
+static bool mods_remove(DyldState *s, DyldProc *p, uint64_t base)
 {
     for (DMod **pp = &p->mods; *pp; pp = &(*pp)->next) {
         DMod *m = *pp;
@@ -206,19 +206,19 @@ static EventModule *make_module(uint64_t *buf, uint16_t type, uint64_t time_ns, 
     return e;
 }
 
-static void send(DyldState *s, const DyldOut *out, const EventModule *e)
+static void dyld_send(DyldState *s, const DyldOut *out, const EventModule *e)
 {
     if (e->h.type == EVENT_MODULE_LOADED) s->stats.loads++;
     else s->stats.unloads++;
     out->put(out->ctx, &e->h);
 }
 
-static void send_cache_region(DyldState *s, DProc *p, uint64_t time_ns, const DyldOut *out)
+static void send_cache_region(DyldState *s, DyldProc *p, uint64_t time_ns, const DyldOut *out)
 {
     uint64_t buf[MODULE_REC_MAX / 8];
     EventModule *e = make_module(buf, EVENT_MODULE_LOADED, time_ns, p->pid, p->cache_base, p->cache_size,
                                  p->cache_uuid, MODULE_SHARED_CACHE, p->cache_path, p->cache_path_len);
-    send(s, out, e);
+    dyld_send(s, out, e);
     s->stats.cache_regions++;
     p->cache_sent = true;
     mods_add(s, p, e, false);
@@ -227,14 +227,14 @@ static void send_cache_region(DyldState *s, DProc *p, uint64_t time_ns, const Dy
 /* Inside the process's shared cache. With the length known it is the range;
  * without it, a MAP with no fsid and no inode at or above the base (dyld
  * leaves both 0 for cache images on MAP; not on UNMAP). */
-static bool in_cache(const DProc *p, uint64_t base, bool use_ids, uint64_t fsid, uint64_t inode)
+static bool in_cache(const DyldProc *p, uint64_t base, bool use_ids, uint64_t fsid, uint64_t inode)
 {
     if (!p->cache_known || base < p->cache_base) return false;
     if (p->cache_size) return base - p->cache_base < p->cache_size;
     return use_ids && fsid == 0 && inode == 0;
 }
 
-static void on_cache(DyldState *s, DProc *p, const Image *im)
+static void on_cache(DyldState *s, DyldProc *p, const Image *im)
 {
     /* SHARED_CACHE may come twice (getDyldCache, then dyldMain.cpp after the
      * restart in the cache): the region is sent once per exec, so only
@@ -253,7 +253,7 @@ static bool is_dyld_path(const Image *im)
     return im->path_len == sizeof DYLD_PATH - 1 && memcmp(im->path, DYLD_PATH, sizeof DYLD_PATH - 1) == 0;
 }
 
-static void on_map(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, const DyldOut *out)
+static void on_map(DyldState *s, DyldProc *p, const Image *im, uint64_t time_ns, const DyldOut *out)
 {
     uint64_t buf[MODULE_REC_MAX / 8];
     bool cache = in_cache(p, im->base, true, im->fsid, im->inode);
@@ -282,7 +282,7 @@ static void on_map(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, co
             p->expect_dyld = false;
             EventModule *e = make_module(buf, EVENT_MODULE_LOADED, time_ns, p->pid, im->base, 0, im->uuid, 0,
                                          im->path, im->path_len);
-            send(s, out, e);
+            dyld_send(s, out, e);
             mods_add(s, p, e, false);
             return;
         }
@@ -293,11 +293,11 @@ static void on_map(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, co
     p->expect_dyld = false;
     EventModule *e = make_module(buf, EVENT_MODULE_LOADED, time_ns, p->pid, im->base, 0, im->uuid, 0, im->path,
                                  im->path_len);
-    send(s, out, e);
+    dyld_send(s, out, e);
     mods_add(s, p, e, true);
 }
 
-static void on_unmap(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, const DyldOut *out)
+static void on_unmap(DyldState *s, DyldProc *p, const Image *im, uint64_t time_ns, const DyldOut *out)
 {
     uint64_t buf[MODULE_REC_MAX / 8];
     if (p->holding) {
@@ -313,7 +313,7 @@ static void on_unmap(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, 
         s->stats.dyld_backdated++;
         e->h.type = EVENT_MODULE_UNLOADED;
         e->time_ns = time_ns;
-        send(s, out, e);
+        dyld_send(s, out, e);
         return;
     }
     /* inside the cache range: never an unload, whatever was recorded (rule 4) */
@@ -321,7 +321,7 @@ static void on_unmap(DyldState *s, DProc *p, const Image *im, uint64_t time_ns, 
         s->stats.unmaps_dropped++; /* a cache image, or never sent */
         return;
     }
-    send(s, out, make_module(buf, EVENT_MODULE_UNLOADED, time_ns, p->pid, im->base, 0, im->uuid, 0, im->path,
+    dyld_send(s, out, make_module(buf, EVENT_MODULE_UNLOADED, time_ns, p->pid, im->base, 0, im->uuid, 0, im->path,
                              im->path_len));
 }
 
@@ -331,7 +331,7 @@ DyldState *dyld_create(Arena *arena, const DyldConfig *cfg)
 {
     DyldState *s = arena_push(arena, sizeof *s);
     DTid **tids = arena_push(arena, TID_BUCKETS * sizeof *tids);
-    DProc **procs = arena_push(arena, PID_BUCKETS * sizeof *procs);
+    DyldProc **procs = arena_push(arena, PID_BUCKETS * sizeof *procs);
     if (!s || !tids || !procs) return NULL;
     memset(s, 0, sizeof *s);
     memset(tids, 0, TID_BUCKETS * sizeof *tids);
@@ -422,7 +422,7 @@ void dyld_event(DyldState *s, const KdBuf *ev, uint32_t pid, bool traced, uint64
         im.path = t->str;
         im.path_len = n;
     }
-    DProc *p = proc_get(s, pid, true);
+    DyldProc *p = dyld_proc_get(s, pid, true);
     if (!p) return;
     switch (id) {
     case KD_EV_DYLD_CACHE_B: on_cache(s, p, &im); break;
@@ -434,7 +434,7 @@ void dyld_event(DyldState *s, const KdBuf *ev, uint32_t pid, bool traced, uint64
 
 void dyld_exec(DyldState *s, uint32_t pid, uint64_t time_ns, const DyldOut *out)
 {
-    DProc *p = proc_get(s, pid, true);
+    DyldProc *p = dyld_proc_get(s, pid, true);
     if (!p) return;
     proc_reset(s, p, out);
     p->exec_ns = time_ns;
@@ -445,10 +445,10 @@ void dyld_exec(DyldState *s, uint32_t pid, uint64_t time_ns, const DyldOut *out)
 
 void dyld_fork(DyldState *s, uint32_t parent, uint32_t child, uint64_t time_ns, const DyldOut *out)
 {
-    DProc *c = proc_get(s, child, true);
+    DyldProc *c = dyld_proc_get(s, child, true);
     if (!c) return;
     proc_reset(s, c, out);
-    DProc *p = proc_get(s, parent, false);
+    DyldProc *p = dyld_proc_get(s, parent, false);
     if (!p || p == c) return;
     c->cache_known = p->cache_known;
     c->cache_sent = p->cache_sent;
@@ -464,7 +464,7 @@ void dyld_fork(DyldState *s, uint32_t parent, uint32_t child, uint64_t time_ns, 
         e->time_ns = time_ns;
         e->pid = child;
         e->flags &= ~(uint32_t)MODULE_AT_START;
-        send(s, out, e);
+        dyld_send(s, out, e);
         if (e->flags & MODULE_SHARED_CACHE) s->stats.cache_regions++;
         mods_add(s, c, e, m->unloadable != 0);
     }
@@ -473,7 +473,7 @@ void dyld_fork(DyldState *s, uint32_t parent, uint32_t child, uint64_t time_ns, 
 void dyld_note(DyldState *s, const EventModule *ev)
 {
     if (ev->h.size < sizeof *ev || ev->h.size > MODULE_REC_MAX || ev->path_len > ev->h.size - sizeof *ev) return;
-    DProc *p = proc_get(s, ev->pid, true);
+    DyldProc *p = dyld_proc_get(s, ev->pid, true);
     if (!p) return;
     if (ev->flags & MODULE_SHARED_CACHE) {
         if (p->cache_sent) return;

@@ -83,7 +83,7 @@ typedef struct {
     Arena *scratch;
     size_t *path_left; /* bytes of path text still allowed in out */
     uint32_t *paths_dropped;
-} Ctx;
+} DwlCtx;
 
 typedef struct { const uint8_t *s; size_t len; } Str;
 
@@ -117,7 +117,7 @@ static Str section_str(const uint8_t *sec, size_t size, uint64_t off)
     return s;
 }
 
-static bool read_form(const Ctx *c, const Hdr *h, Rd *r, uint64_t form, Val *v)
+static bool dwl_read_form(const DwlCtx *c, const Hdr *h, Rd *r, uint64_t form, Val *v)
 {
     v->u = 0;
     v->s = k_empty;
@@ -140,7 +140,7 @@ static bool read_form(const Ctx *c, const Hdr *h, Rd *r, uint64_t form, Val *v)
 /* NULL with *oom set: the arena is out of memory. NULL without: the path
  * budget is spent (a few tiny entries naming one huge directory), the entry
  * stays "no such file". */
-static const char *make_path(const Ctx *c, Str dir, bool has_dir, Str name, bool *oom)
+static const char *make_path(const DwlCtx *c, Str dir, bool has_dir, Str name, bool *oom)
 {
     bool join = has_dir && dir.len > 0 && name.len > 0 && name.s[0] != '/';
     size_t sep = join && dir.s[dir.len - 1] != '/';
@@ -174,7 +174,7 @@ static bool read_fmt(Rd *r, Fmt *f)
  * dirs[h->ndirs] and files[h->nslots] (zeroed) are filled. Same control flow
  * in both, so the counts always match. False: malformed (or out of memory when
  * *oom is set). */
-static bool parse_tables(const Ctx *c, Hdr *h, bool store, Str *dirs, const char **files, bool *oom)
+static bool parse_tables(const DwlCtx *c, Hdr *h, bool store, Str *dirs, const char **files, bool *oom)
 {
     Rd rd = h->tables; /* a copy: the header can be parsed again */
     Rd *r = &rd;
@@ -193,7 +193,7 @@ static bool parse_tables(const Ctx *c, Hdr *h, bool store, Str *dirs, const char
                 uint64_t dir = 0;
                 for (unsigned k = 0; k < f.n; k++) {
                     Val v;
-                    if (!read_form(c, h, r, f.form[k], &v)) return false;
+                    if (!dwl_read_form(c, h, r, f.form[k], &v)) return false;
                     if (f.type[k] == 1) path = v.s;
                     else if (f.type[k] == 2) dir = v.u;
                 }
@@ -237,7 +237,7 @@ static bool parse_tables(const Ctx *c, Hdr *h, bool store, Str *dirs, const char
 
 /* ------------------------------------------------------------- header */
 
-static int next_unit(const Ctx *c, size_t *pos, Hdr *h)
+static int next_unit(const DwlCtx *c, size_t *pos, Hdr *h)
 {
     if (*pos >= c->line_size) return U_END;
     Rd r = { c->line + *pos, c->line + c->line_size, false };
@@ -408,7 +408,7 @@ bool dwarf_line_parse(DwarfLineTable *t, Arena *out, Arena *scratch,
     memset(t, 0, sizeof *t);
     size_t path_left = 0;
     uint32_t paths_dropped = 0, seqs_dropped = 0;
-    Ctx c = { line, line_size, line_str, line_str_size, str, str_size, out, scratch, &path_left,
+    DwlCtx c = { line, line_size, line_str, line_str_size, str, str_size, out, scratch, &path_left,
               &paths_dropped };
     /* Path text in out is capped well above any real table. */
     size_t in = line_size + line_str_size;

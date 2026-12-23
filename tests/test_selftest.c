@@ -1,4 +1,4 @@
-/* The selftest's runs and claims (src/capture/selftest.h) over the
+/* The selftest's runs and claims (src/helper/selftest.h) over the
  * synthetic backend: the plain env passes every claim it can check, and each
  * kind of fault in the stream or the shape makes its claim fail. */
 #define _POSIX_C_SOURCE 200809L
@@ -8,7 +8,7 @@
 
 #include "capture/fake/fake_backend.h"
 #include "capture/fake/fake_modules.h"
-#include "capture/selftest.h"
+#include "helper/selftest.h"
 
 /* The fake backend only checks that LaunchSpec.user is set. */
 static const OsUser zero_user;

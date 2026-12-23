@@ -24,7 +24,7 @@
 
 /* ---------------------------------------------------------------- common */
 
-static void *copy_list(Arena *a, const void *src, size_t bytes)
+static void *atime_copy_list(Arena *a, const void *src, size_t bytes)
 {
     if (!bytes || !src)
         return NULL;
@@ -39,19 +39,19 @@ static bool copy_query(Arena *a, SessionQuery *pq, const SessionQuery *q)
 {
     bool ok = true;
     if (q->thread_count) {
-        pq->threads = copy_list(a, q->threads, (size_t)q->thread_count * sizeof(uint32_t));
+        pq->threads = atime_copy_list(a, q->threads, (size_t)q->thread_count * sizeof(uint32_t));
         ok = ok && pq->threads;
     }
     if (q->process_count) {
-        pq->processes = copy_list(a, q->processes, (size_t)q->process_count * sizeof(uint32_t));
+        pq->processes = atime_copy_list(a, q->processes, (size_t)q->process_count * sizeof(uint32_t));
         ok = ok && pq->processes;
     }
     if (q->module_count) {
-        pq->modules = copy_list(a, q->modules, (size_t)q->module_count * sizeof(SymModule));
+        pq->modules = atime_copy_list(a, q->modules, (size_t)q->module_count * sizeof(SymModule));
         ok = ok && pq->modules;
     }
     if (q->search_len) {
-        pq->search = copy_list(a, q->search, q->search_len);
+        pq->search = atime_copy_list(a, q->search, q->search_len);
         ok = ok && pq->search;
     }
     return ok;

@@ -18,7 +18,7 @@
 #include "ui/func_label.h"
 #include "ui/view.h"
 
-enum { COL_NAME, COL_SELF, COL_TOTAL, COL_SAMPLES, COL_MODULE };
+enum { FN_COL_NAME, FN_COL_SELF, FN_COL_TOTAL, FN_COL_SAMPLES, FN_COL_MODULE };
 enum { ROW_FUNC, ROW_INV, ROW_EDGE };
 
 typedef struct Row {
@@ -48,11 +48,11 @@ typedef struct FunctionsState {
     uint32_t       reset_serial;
 } FunctionsState;
 
-static FunctionsState g_fn = { .sort = { COL_SELF, true }, .cursor = -1 };
+static FunctionsState g_fn = { .sort = { FN_COL_SELF, true }, .cursor = -1 };
 
 /* ------------------------------------------------------------- open set */
 
-static uint32_t open_find(const FunctionsState *s, uint64_t h)   /* first index with open[i] >= h */
+static uint32_t fn_open_find(const FunctionsState *s, uint64_t h)   /* first index with open[i] >= h */
 {
     uint32_t lo = 0, hi = s->open_n;
     while (lo < hi) {
@@ -62,15 +62,15 @@ static uint32_t open_find(const FunctionsState *s, uint64_t h)   /* first index 
     return lo;
 }
 
-static bool open_has(const FunctionsState *s, uint64_t h)
+static bool fn_open_has(const FunctionsState *s, uint64_t h)
 {
-    uint32_t i = open_find(s, h);
+    uint32_t i = fn_open_find(s, h);
     return i < s->open_n && s->open[i] == h;
 }
 
-static void open_add(FunctionsState *s, uint64_t h)
+static void fn_open_add(FunctionsState *s, uint64_t h)
 {
-    uint32_t i = open_find(s, h);
+    uint32_t i = fn_open_find(s, h);
     if (i < s->open_n && s->open[i] == h) return;
     if (s->open_n == s->open_cap) {
         uint32_t nc = s->open_cap ? s->open_cap * 2 : 256;
@@ -84,9 +84,9 @@ static void open_add(FunctionsState *s, uint64_t h)
     s->open_n++;
 }
 
-static void open_remove(FunctionsState *s, uint64_t h)
+static void fn_open_remove(FunctionsState *s, uint64_t h)
 {
-    uint32_t i = open_find(s, h);
+    uint32_t i = fn_open_find(s, h);
     if (i >= s->open_n || s->open[i] != h) return;
     memmove(s->open + i, s->open + i + 1, (size_t)(s->open_n - i - 1) * sizeof *s->open);
     s->open_n--;
@@ -94,43 +94,43 @@ static void open_remove(FunctionsState *s, uint64_t h)
 
 /* ---------------------------------------------------------------- hashing */
 
-static uint64_t mix(uint64_t h, uint64_t v)
+static uint64_t fn_mix(uint64_t h, uint64_t v)
 {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     h *= 0xff51afd7ed558ccdull;
     return h ^ (h >> 32);
 }
 
-static uint64_t key_hash(const AggFuncKey *k)
+static uint64_t fn_key_hash(const AggFuncKey *k)
 {
-    uint64_t h = mix(0x7654321ull, k->flags);
-    h = mix(h, k->module);
-    h = mix(h, k->start);
-    h = mix(h, k->inl_line);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_name);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_file);
+    uint64_t h = fn_mix(0x7654321ull, k->flags);
+    h = fn_mix(h, k->module);
+    h = fn_mix(h, k->start);
+    h = fn_mix(h, k->inl_line);
+    h = fn_mix(h, (uint64_t)(uintptr_t)k->inl_name);
+    h = fn_mix(h, (uint64_t)(uintptr_t)k->inl_file);
     return h;
 }
 
 /* ------------------------------------------------------------ accessors */
 
 static const AggFunction *tfunc(const AggProfile *p, uint32_t i) { return (const AggFunction *)seg_at(&p->functions, i); }
-static const AggEdge *tedge(const AggProfile *p, uint32_t i) { return (const AggEdge *)seg_at(&p->edges, i); }
+static const AggEdge *fn_tedge(const AggProfile *p, uint32_t i) { return (const AggEdge *)seg_at(&p->edges, i); }
 static const AggTreeNode *inode(const AggProfile *p, uint32_t i) { return (const AggTreeNode *)seg_at(&p->inverted, i); }
-static const AggTreeNode *tnode(const AggProfile *p, uint32_t i) { return (const AggTreeNode *)seg_at(&p->tree, i); }
+static const AggTreeNode *fn_tnode(const AggProfile *p, uint32_t i) { return (const AggTreeNode *)seg_at(&p->tree, i); }
 
-static bool selectable(const AggFuncKey *k) { return !(k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED)); }
+static bool fn_selectable(const AggFuncKey *k) { return !(k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED)); }
 
 /* ------------------------------------------------------------ sorting */
 
-typedef struct SortCtx {
+typedef struct FnSortCtx {
     const AggProfile *p;
     cui_table_sort    sort;
     const ViewCtx    *vc;
     const char       *pool;   /* name or module text of each function, by pool_off[function] */
     const uint32_t   *pool_off;
-} SortCtx;
-static SortCtx g_sc;   /* UI thread only, set around each qsort */
+} FnSortCtx;
+static FnSortCtx g_sc;   /* UI thread only, set around each qsort */
 
 static int cmp_u64(uint64_t a, uint64_t b) { return a < b ? -1 : a > b ? 1 : 0; }
 
@@ -140,11 +140,11 @@ static int func_cmp(const void *pa, const void *pb)
     const AggFunction *fa = tfunc(g_sc.p, ra->idx), *fb = tfunc(g_sc.p, rb->idx);
     int c = 0;
     switch (g_sc.sort.column) {
-    case COL_NAME: case COL_MODULE:
+    case FN_COL_NAME: case FN_COL_MODULE:
         c = strcmp(g_sc.pool + g_sc.pool_off[ra->idx], g_sc.pool + g_sc.pool_off[rb->idx]);
         break;
-    case COL_TOTAL:   c = cmp_u64(fa->total_ns, fb->total_ns); break;
-    case COL_SAMPLES: c = cmp_u64(fa->total_samples, fb->total_samples); break;
+    case FN_COL_TOTAL:   c = cmp_u64(fa->total_ns, fb->total_ns); break;
+    case FN_COL_SAMPLES: c = cmp_u64(fa->total_samples, fb->total_samples); break;
     default:          c = cmp_u64(fa->self_ns, fb->self_ns); break;
     }
     if (g_sc.sort.descending) c = -c;
@@ -164,7 +164,7 @@ static int weight_cmp(const void *pa, const void *pb)   /* callers: heaviest fir
 
 /* ----------------------------------------------------------- tree build */
 
-static bool grow_nodes(FunctionsState *s, uint32_t need)
+static bool fn_grow_nodes(FunctionsState *s, uint32_t need)
 {
     if (need <= s->cap) return true;
     uint32_t nc = s->cap ? s->cap : 1024;
@@ -210,8 +210,8 @@ static bool has_callers(const AggProfile *p, const Row *r)
 static void gather_callers(FunctionsState *s, const AggProfile *p, const Row *r)
 {
     if (r->kind == ROW_EDGE || (r->kind == ROW_FUNC && tfunc(p, r->idx)->inverted_node == SESSION_NONE)) {
-        for (uint32_t e = tfunc(p, r->idx)->first_caller; e != SESSION_NONE; e = tedge(p, e)->next_same_callee) {
-            const AggEdge *ed = tedge(p, e);
+        for (uint32_t e = tfunc(p, r->idx)->first_caller; e != SESSION_NONE; e = fn_tedge(p, e)->next_same_callee) {
+            const AggEdge *ed = fn_tedge(p, e);
             if (!tmp_push(s, (Row){ ROW_EDGE, ed->caller, ed->caller, ed->samples, ed->ns })) break;
         }
         return;
@@ -230,11 +230,11 @@ static int link_level(FunctionsState *s, const AggProfile *p, uint32_t base, int
     uint32_t k = s->tmp_n - base;
     if (k == 0) return -1;
     uint32_t first = s->n;
-    if (!grow_nodes(s, first + k)) { s->tmp_n = base; return -1; }
+    if (!fn_grow_nodes(s, first + k)) { s->tmp_n = base; return -1; }
     for (uint32_t i = 0; i < k; i++) {
         uint32_t id = first + i;
         s->rows[id] = s->tmp[base + i];
-        s->hash[id] = mix(parent_hash, key_hash(&tfunc(p, s->rows[id].func)->key));
+        s->hash[id] = fn_mix(parent_hash, fn_key_hash(&tfunc(p, s->rows[id].func)->key));
         s->nodes[id].parent = parent_idx;
         s->nodes[id].first_child = -1;
         s->nodes[id].next_sibling = i + 1 < k ? (int)(id + 1) : -1;
@@ -245,7 +245,7 @@ static int link_level(FunctionsState *s, const AggProfile *p, uint32_t base, int
 
     for (uint32_t i = 0; i < k; i++) {
         uint32_t id = first + i;
-        if (!(s->nodes[id].flags & CUI_TREE_HAS_CHILDREN) || !open_has(s, s->hash[id])) continue;
+        if (!(s->nodes[id].flags & CUI_TREE_HAS_CHILDREN) || !fn_open_has(s, s->hash[id])) continue;
         uint32_t cb = s->tmp_n;
         gather_callers(s, p, &s->rows[id]);
         qsort(s->tmp + cb, s->tmp_n - cb, sizeof *s->tmp, weight_cmp);
@@ -291,7 +291,7 @@ void view_functions_draw(ViewCtx *vc)
         view_placeholder(vc, "Functions", "No samples in this range.");
         return;
     }
-    uint64_t whole = tnode(p, 0)->total_ns;
+    uint64_t whole = fn_tnode(p, 0)->total_ns;
 
     s->vc = vc;
     s->n = 0;
@@ -309,7 +309,7 @@ void view_functions_draw(ViewCtx *vc)
     g_sc.pool = NULL; g_sc.pool_off = NULL;
     char *pool = NULL;
     uint32_t *poff = NULL;
-    if (s->sort.column == COL_NAME || s->sort.column == COL_MODULE) {
+    if (s->sort.column == FN_COL_NAME || s->sort.column == FN_COL_MODULE) {
         /* format each text once, not twice per comparison */
         size_t cap = (size_t)s->tmp_n * 48 + 64, len = 0;
         pool = malloc(cap);
@@ -318,7 +318,7 @@ void view_functions_draw(ViewCtx *vc)
             for (uint32_t i = 0; i < s->tmp_n; i++) {
                 char txt[200];
                 const AggFuncKey *k = &tfunc(p, s->tmp[i].idx)->key;
-                if (s->sort.column == COL_NAME) view_func_name(vc, k, txt, sizeof txt);
+                if (s->sort.column == FN_COL_NAME) view_func_name(vc, k, txt, sizeof txt);
                 else view_func_module(vc, k, txt, sizeof txt);
                 size_t l = strlen(txt) + 1;
                 if (len + l > cap) {
@@ -333,7 +333,7 @@ void view_functions_draw(ViewCtx *vc)
             }
         }
         if (pool && poff && len != (size_t)-1) { g_sc.pool = pool; g_sc.pool_off = poff; }
-        else g_sc.sort.column = COL_SELF;   /* out of memory: fall back to self time */
+        else g_sc.sort.column = FN_COL_SELF;   /* out of memory: fall back to self time */
     }
     qsort(s->tmp, s->tmp_n, sizeof *s->tmp, func_cmp);
     free(pool);
@@ -350,7 +350,7 @@ void view_functions_draw(ViewCtx *vc)
     /* A screenshot has no pointer: it opens the heaviest function's callers. */
     if (vc->screenshot && !s->shot_open) {
         s->shot_open = true;
-        open_add(s, mix(0, key_hash(&tfunc(p, s->tmp[0].func)->key)));
+        fn_open_add(s, fn_mix(0, fn_key_hash(&tfunc(p, s->tmp[0].func)->key)));
     }
     int root = link_level(s, p, 0, -1, 0);
     if (root < 0 || s->n == 0) return;
@@ -401,8 +401,8 @@ void view_functions_draw(ViewCtx *vc)
     for (int k = 0; k < ev.load_count; k++) s->nodes[ev.load[k]].flags &= ~(uint32_t)CUI_TREE_LOADING;
     for (uint32_t i = 0; i < s->n; i++) {
         if (!(s->nodes[i].flags & CUI_TREE_HAS_CHILDREN)) continue;
-        if (s->nodes[i].flags & CUI_TREE_OPEN) open_add(s, s->hash[i]);
-        else open_remove(s, s->hash[i]);
+        if (s->nodes[i].flags & CUI_TREE_OPEN) fn_open_add(s, s->hash[i]);
+        else fn_open_remove(s, s->hash[i]);
     }
 
     if (ev.selection_changed) {
@@ -412,7 +412,7 @@ void view_functions_draw(ViewCtx *vc)
             if (s->nodes[i].flags & CUI_TREE_SELECTED) pick = (int)i;
         if (pick >= 0) {
             const AggFuncKey *k = &tfunc(p, s->rows[pick].func)->key;
-            if (selectable(k)) view_select(vs, k);
+            if (fn_selectable(k)) view_select(vs, k);
             else view_deselect(vs);
             s->sel_path = s->hash[pick];
         } else view_deselect(vs);

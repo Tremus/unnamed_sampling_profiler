@@ -16,7 +16,7 @@
  *   Section header: 40 bytes, Name[8], VirtualSize @8, VirtualAddress @12, SizeOfRawData @16,
  *         PointerToRawData @20, Characteristics @36. */
 
-#define MAX_SECTIONS   96u            /* the limit Windows' loader enforces */
+#define PE_MAX_SECTIONS   96u            /* the limit Windows' loader enforces */
 #define MAX_READ       0x7FFFFFFFu    /* pe_open refuses larger files */
 #define DIR_EXPORT     0u
 #define DIR_EXCEPTION  3u
@@ -24,12 +24,12 @@
 #define CHAIN_LIMIT    16u
 #define MAX_PATH_BYTES 32768u         /* longest PDB path taken */
 
-static uint32_t rd16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
-static uint32_t rd32(const uint8_t *p) { return rd16(p) | rd16(p + 2) << 16; }
-static uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+static uint32_t pe_rd16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static uint32_t pe_rd32(const uint8_t *p) { return pe_rd16(p) | pe_rd16(p + 2) << 16; }
+static uint64_t pe_rd64(const uint8_t *p) { return (uint64_t)pe_rd32(p) | (uint64_t)pe_rd32(p + 4) << 32; }
 
 /* [off, off + len) inside a buffer of size bytes, without overflow. */
-static bool in_range(size_t size, uint64_t off, uint64_t len) {
+static bool pe_in_range(size_t size, uint64_t off, uint64_t len) {
     return off <= size && len <= size - off;
 }
 
@@ -59,12 +59,12 @@ const uint8_t *pe_rva_ptr(const Pe *p, uint32_t rva, uint64_t len) {
         if (rva < s->rva) continue;
         uint64_t d = (uint64_t)rva - s->rva;
         if (d < s->raw_size && len <= s->raw_size - d) {
-            if (!in_range(p->file_size, (uint64_t)s->raw_offset + d, len)) return NULL;
+            if (!pe_in_range(p->file_size, (uint64_t)s->raw_offset + d, len)) return NULL;
             return p->file + s->raw_offset + d;
         }
     }
     uint64_t hdr = p->size_of_headers < p->file_size ? p->size_of_headers : p->file_size;
-    if (in_range((size_t)hdr, rva, len)) return p->file + rva;
+    if (pe_in_range((size_t)hdr, rva, len)) return p->file + rva;
     return NULL;
 }
 
@@ -89,7 +89,7 @@ static const char *str_at(const Pe *p, uint32_t rva, uint32_t *len, size_t max) 
     return (const char *)s;
 }
 
-static void *apush(Arena *a, uint32_t count, size_t elem) {
+static void *pe_apush(Arena *a, uint32_t count, size_t elem) {
     if (count == 0 || count > SIZE_MAX / elem) return NULL;
     return arena_push(a, (size_t)count * elem);
 }
@@ -105,58 +105,58 @@ static PeError read_headers(Pe *p, DataDir dirs[16], uint32_t *ndirs, Arena *are
     size_t n = p->file_size;
     if (n < 0x40) return n >= 2 && f[0] == 'M' && f[1] == 'Z' ? PE_ERR_TRUNCATED : PE_ERR_FORMAT;
     if (f[0] != 'M' || f[1] != 'Z') return PE_ERR_FORMAT;
-    uint32_t pe = rd32(f + 0x3C);
-    if (!in_range(n, pe, 24)) return PE_ERR_TRUNCATED;
+    uint32_t pe = pe_rd32(f + 0x3C);
+    if (!pe_in_range(n, pe, 24)) return PE_ERR_TRUNCATED;
     if (memcmp(f + pe, "PE\0\0", 4) != 0) return PE_ERR_FORMAT;
 
     const uint8_t *coff = f + pe + 4;
-    p->machine = rd16(coff);
-    uint32_t nsec = rd16(coff + 2);
-    p->timestamp = rd32(coff + 4);
-    uint32_t optsz = rd16(coff + 16);
-    p->characteristics = rd16(coff + 18);
-    if (nsec == 0 || nsec > MAX_SECTIONS) return PE_ERR_FORMAT;
+    p->machine = pe_rd16(coff);
+    uint32_t nsec = pe_rd16(coff + 2);
+    p->timestamp = pe_rd32(coff + 4);
+    uint32_t optsz = pe_rd16(coff + 16);
+    p->characteristics = pe_rd16(coff + 18);
+    if (nsec == 0 || nsec > PE_MAX_SECTIONS) return PE_ERR_FORMAT;
     if (optsz < 96) return PE_ERR_FORMAT;
     uint64_t opt = (uint64_t)pe + 24;
-    if (!in_range(n, opt, optsz)) return PE_ERR_TRUNCATED;
+    if (!pe_in_range(n, opt, optsz)) return PE_ERR_TRUNCATED;
     const uint8_t *o = f + opt;
 
-    uint32_t magic = rd16(o);
+    uint32_t magic = pe_rd16(o);
     uint32_t dir_off, cnt_off;
     if (magic == 0x20B) {
         p->is_pe32plus = true;
         if (optsz < 112) return PE_ERR_FORMAT;
-        p->image_base = rd64(o + 24);
+        p->image_base = pe_rd64(o + 24);
         cnt_off = 108;
         dir_off = 112;
     } else if (magic == 0x10B) {
-        p->image_base = rd32(o + 28);
+        p->image_base = pe_rd32(o + 28);
         cnt_off = 92;
         dir_off = 96;
     } else {
         return PE_ERR_FORMAT;
     }
-    p->entry_rva = rd32(o + 16);
-    p->size_of_image = rd32(o + 56);
-    p->size_of_headers = rd32(o + 60);
+    p->entry_rva = pe_rd32(o + 16);
+    p->size_of_image = pe_rd32(o + 56);
+    p->size_of_headers = pe_rd32(o + 60);
     if (p->size_of_image == 0 || p->size_of_headers > p->size_of_image) return PE_ERR_FORMAT;
 
-    uint32_t nd = rd32(o + cnt_off);
+    uint32_t nd = pe_rd32(o + cnt_off);
     uint32_t room = (optsz - dir_off) / 8;
     if (nd > 16) nd = 16;
     if (nd > room) nd = room;
     for (uint32_t i = 0; i < 16; i++) {
         dirs[i].rva = dirs[i].size = 0;
         if (i < nd) {
-            dirs[i].rva = rd32(o + dir_off + 8 * i);
-            dirs[i].size = rd32(o + dir_off + 8 * i + 4);
+            dirs[i].rva = pe_rd32(o + dir_off + 8 * i);
+            dirs[i].size = pe_rd32(o + dir_off + 8 * i + 4);
         }
     }
     *ndirs = nd;
 
     uint64_t sec = opt + optsz;
-    if (!in_range(n, sec, (uint64_t)nsec * 40)) return PE_ERR_TRUNCATED;
-    p->sects = apush(arena, nsec, sizeof *p->sects);
+    if (!pe_in_range(n, sec, (uint64_t)nsec * 40)) return PE_ERR_TRUNCATED;
+    p->sects = pe_apush(arena, nsec, sizeof *p->sects);
     if (!p->sects) return PE_ERR_MEMORY;
     p->nsects = nsec;
     for (uint32_t i = 0; i < nsec; i++) {
@@ -164,14 +164,14 @@ static PeError read_headers(Pe *p, DataDir dirs[16], uint32_t *ndirs, Arena *are
         PeSection *d = &p->sects[i];
         memcpy(d->name, s, 8);
         d->name[8] = 0;
-        d->vsize = rd32(s + 8);
-        d->rva = rd32(s + 12);
-        d->raw_size = rd32(s + 16);
-        d->raw_offset = rd32(s + 20);
-        d->characteristics = rd32(s + 36);
+        d->vsize = pe_rd32(s + 8);
+        d->rva = pe_rd32(s + 12);
+        d->raw_size = pe_rd32(s + 16);
+        d->raw_offset = pe_rd32(s + 20);
+        d->characteristics = pe_rd32(s + 36);
         if (d->rva >= p->size_of_image) return PE_ERR_FORMAT;
         if (d->raw_size == 0) continue;
-        if (!in_range(n, d->raw_offset, d->raw_size)) return PE_ERR_TRUNCATED;
+        if (!pe_in_range(n, d->raw_offset, d->raw_size)) return PE_ERR_TRUNCATED;
     }
     return PE_OK;
 }
@@ -184,10 +184,10 @@ static PeError read_exports(Pe *p, const DataDir *d, Arena *arena) {
     if (!e || d->size < 40) { p->damaged |= PE_DAMAGED_EXPORTS; return PE_OK; }
     p->export_dir_rva = d->rva;
     p->export_dir_size = d->size;
-    uint32_t base = rd32(e + 16);
-    uint32_t nfuncs = rd32(e + 20);
-    uint32_t nnames = rd32(e + 24);
-    uint32_t aof = rd32(e + 28), aon = rd32(e + 32), aoo = rd32(e + 36);
+    uint32_t base = pe_rd32(e + 16);
+    uint32_t nfuncs = pe_rd32(e + 20);
+    uint32_t nnames = pe_rd32(e + 24);
+    uint32_t aof = pe_rd32(e + 28), aon = pe_rd32(e + 32), aoo = pe_rd32(e + 36);
     if (nfuncs == 0) return PE_OK;
     if (base > UINT32_MAX - nfuncs) { p->damaged |= PE_DAMAGED_EXPORTS; return PE_OK; }   /* ordinals would wrap */
     /* the tables must lie in the file; that also bounds the counts by the file size */
@@ -199,14 +199,14 @@ static PeError read_exports(Pe *p, const DataDir *d, Arena *arena) {
     /* the table may be large and mostly empty: size the result by the slots in use */
     uint32_t used = 0;
     for (uint32_t i = 0; i < nfuncs; i++)
-        if (rd32(funcs + 4 * (size_t)i) != 0) used++;
+        if (pe_rd32(funcs + 4 * (size_t)i) != 0) used++;
     if (used == 0) return PE_OK;
-    PeExport *out = apush(arena, used, sizeof *out);
+    PeExport *out = pe_apush(arena, used, sizeof *out);
     if (!out) return PE_ERR_MEMORY;
     memset(out, 0, (size_t)used * sizeof *out);
     uint32_t count = 0;
     for (uint32_t i = 0; i < nfuncs; i++) {
-        uint32_t rva = rd32(funcs + 4 * (size_t)i);
+        uint32_t rva = pe_rd32(funcs + 4 * (size_t)i);
         if (rva == 0) continue;
         PeExport *x = &out[count++];
         x->ordinal = base + i;
@@ -221,7 +221,7 @@ static PeError read_exports(Pe *p, const DataDir *d, Arena *arena) {
         }
     }
     for (uint32_t k = 0; k < nnames; k++) {
-        uint32_t ord = base + rd16(ords + 2 * (size_t)k);
+        uint32_t ord = base + pe_rd16(ords + 2 * (size_t)k);
         /* entries ascend by ordinal: binary search */
         uint32_t lo = 0, hi = count;
         while (lo < hi) {
@@ -231,7 +231,7 @@ static PeError read_exports(Pe *p, const DataDir *d, Arena *arena) {
         }
         if (lo >= count || out[lo].ordinal != ord || out[lo].name) continue;
         uint32_t len;
-        const char *s = str_at(p, rd32(names + 4 * (size_t)k), &len, 4096);
+        const char *s = str_at(p, pe_rd32(names + 4 * (size_t)k), &len, 4096);
         if (!s) { p->damaged |= PE_DAMAGED_EXPORTS; continue; }
         out[lo].name = s;
         out[lo].name_len = len;
@@ -274,12 +274,12 @@ static PeError read_pdata(Pe *p, const DataDir *d, Arena *arena) {
     uint32_t n = d->size / 12;
     const uint8_t *t = pe_rva_ptr(p, d->rva, (uint64_t)n * 12);
     if (!t) { p->damaged |= PE_DAMAGED_PDATA; return PE_OK; }
-    PeFunc *out = apush(arena, n, sizeof *out);
+    PeFunc *out = pe_apush(arena, n, sizeof *out);
     if (!out) return PE_ERR_MEMORY;
     uint32_t count = 0;
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *e = t + 12 * (size_t)i;
-        uint32_t begin = rd32(e), end = rd32(e + 4), unwind = rd32(e + 8);
+        uint32_t begin = pe_rd32(e), end = pe_rd32(e + 4), unwind = pe_rd32(e + 8);
         if (begin == 0 && end == 0 && unwind == 0) continue;   /* padding */
         if (begin >= end || end > p->size_of_image) { p->damaged |= PE_DAMAGED_PDATA; continue; }
         PeFunc *f = &out[count++];
@@ -295,10 +295,10 @@ static PeError read_pdata(Pe *p, const DataDir *d, Arena *arena) {
             const uint8_t *par;
             bool bad;
             if (!chain_parent(p, cur_unwind, &par, &bad)) { ok = !bad; break; }
-            uint32_t pb = rd32(par), pe = rd32(par + 4);
+            uint32_t pb = pe_rd32(par), pe = pe_rd32(par + 4);
             if (pb == 0 || pb >= pe || pe > p->size_of_image) break;
             owner = pb;
-            cur_unwind = rd32(par + 8);
+            cur_unwind = pe_rd32(par + 8);
         }
         if (ok) f->owner = owner;
         else p->damaged |= PE_DAMAGED_PDATA;
@@ -346,9 +346,9 @@ static void read_codeview(Pe *p, const DataDir *d) {
     if (!t) { p->damaged |= PE_DAMAGED_DEBUG; return; }
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *e = t + 28 * (size_t)i;
-        if (rd32(e + 12) != 2) continue;
-        uint32_t size = rd32(e + 16), off = rd32(e + 24);
-        if (size < 25 || !in_range(p->file_size, off, size)) { p->damaged |= PE_DAMAGED_DEBUG; continue; }
+        if (pe_rd32(e + 12) != 2) continue;
+        uint32_t size = pe_rd32(e + 16), off = pe_rd32(e + 24);
+        if (size < 25 || !pe_in_range(p->file_size, off, size)) { p->damaged |= PE_DAMAGED_DEBUG; continue; }
         const uint8_t *r = p->file + off;
         if (memcmp(r, "RSDS", 4) != 0) continue;
         size_t room = size - 24;
@@ -356,7 +356,7 @@ static void read_codeview(Pe *p, const DataDir *d) {
         const void *z = memchr(r + 24, 0, room);
         if (!z) { p->damaged |= PE_DAMAGED_DEBUG; continue; }
         memcpy(p->guid, r + 4, 16);
-        p->age = rd32(r + 20);
+        p->age = pe_rd32(r + 20);
         p->pdb_path = (const char *)(r + 24);
         p->pdb_path_len = (uint32_t)((const uint8_t *)z - (r + 24));
         p->has_codeview = true;

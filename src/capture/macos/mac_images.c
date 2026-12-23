@@ -110,7 +110,7 @@ typedef struct {
     void      *arg;
 } Out;
 
-static void send(const Out *o, uint64_t base, uint64_t size, const uint8_t *uuid, uint32_t flags, const char *path,
+static void images_send(const Out *o, uint64_t base, uint64_t size, const uint8_t *uuid, uint32_t flags, const char *path,
                  uint32_t path_len)
 {
     uint64_t buf[(sizeof(EventModule) + PATH_LEN_MAX + 8) / 8];
@@ -236,7 +236,7 @@ int mac_task_images(int32_t pid, uint64_t time_ns, MacImageFn fn, void *arg)
         uint8_t u[16] = { 0 };
         rd_uuid(task, dyld, u);
         uint32_t len = HAS(dyldPath) ? rd_str(task, (uint64_t)(uintptr_t)all.dyldPath, path, PATH_LEN_MAX + 1) : 0;
-        send(&o, dyld, 0, u, 0, path, len);
+        images_send(&o, dyld, 0, u, 0, path, len);
     }
     bool region_sent = false;
     for (uint32_t i = 0; i < n; i++) {
@@ -247,7 +247,7 @@ int mac_task_images(int32_t pid, uint64_t time_ns, MacImageFn fn, void *arg)
                         (cache_size ? addr - cache_base < cache_size : u == NULL);
         if (in_cache) {
             if (!region_sent)
-                send(&o, cache_base, cache_size, cache_uuid, MODULE_SHARED_CACHE, cache_path,
+                images_send(&o, cache_base, cache_size, cache_uuid, MODULE_SHARED_CACHE, cache_path,
                      (uint32_t)strlen(cache_path));
             region_sent = true;
             continue;
@@ -256,7 +256,7 @@ int mac_task_images(int32_t pid, uint64_t time_ns, MacImageFn fn, void *arg)
         if (u) memcpy(uu, u->imageUUID, 16);
         else rd_uuid(task, addr, uu);
         uint32_t len = rd_str(task, (uint64_t)(uintptr_t)infos[i].imageFilePath, path, PATH_LEN_MAX + 1);
-        send(&o, addr, 0, uu, 0, path, len);
+        images_send(&o, addr, 0, uu, 0, path, len);
     }
     rc = 0;
 out:

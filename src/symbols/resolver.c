@@ -12,7 +12,7 @@
  *     which trim (no lookup running then, by contract) or destroy frees.
  *   - Every string handed out is interned (Res.strs, str_lock) and lives until
  *     destroy. The worker interns names while it builds tables, including the
- *     debug information's (through ImgCtx), so lookups never intern.
+ *     debug information's (through ImgCtx), so lookups never res_intern.
  *   - The worker reads modules from a queue in order of demand (head = most
  *     recently asked). Only the worker touches files and the formats' private
  *     state (open shared caches), so that is serialised by construction.
@@ -46,7 +46,7 @@
 #define IMPORT_DEPTH    8u
 #define IMPORT_REQUESTS 16u                 /* images queued by one resolve_import */
 #define TABLES_RESERVE  ((size_t)4 << 20)   /* first block; arenas chain beyond */
-#define PATH_CAP        4096
+#define RES_PATH_CAP        4096
 
 /* ---------------------------------------------------------------- strings */
 
@@ -219,7 +219,7 @@ static const char *intern_locked(Res *r, const char *s, size_t len)
     return e->s;
 }
 
-static const char *intern(Res *r, const char *s, size_t len)
+static const char *res_intern(Res *r, const char *s, size_t len)
 {
     os_mutex_lock(&r->str_lock);
     const char *p = intern_locked(r, s, len);
@@ -228,14 +228,14 @@ static const char *intern(Res *r, const char *s, size_t len)
 }
 
 /* a followed by b */
-static const char *intern_cat(Res *r, const char *a, size_t al, const char *b, size_t bl)
+static const char *res_intern_cat(Res *r, const char *a, size_t al, const char *b, size_t bl)
 {
     char buf[1024];
     char *p = al + bl <= sizeof buf ? buf : malloc(al + bl + 1);
     if (!p) return NULL;
     memcpy(p, a, al);
     memcpy(p + al, b, bl);
-    const char *s = intern(r, p, al + bl);
+    const char *s = res_intern(r, p, al + bl);
     if (p != buf) free(p);
     return s;
 }
@@ -244,7 +244,7 @@ static const char *intern_synthetic(Res *r, const char *mname, uint64_t start)
 {
     char suf[24];
     int n = snprintf(suf, sizeof suf, "+0x%llx", (unsigned long long)start);
-    return intern_cat(r, mname, strlen(mname), suf, (size_t)n);
+    return res_intern_cat(r, mname, strlen(mname), suf, (size_t)n);
 }
 
 /* "<name>+0x<off>", the name cut to fit (symbols.h SymLookup.fallback). */
@@ -309,12 +309,12 @@ static const char *display_name(Res *r, const char *path, const ImgId *id)
 {
     if (*path) {
         const char *b = os_path_basename(path);
-        return intern(r, b, strlen(b));
+        return res_intern(r, b, strlen(b));
     }
     if (id && id->len >= 4) {
         char hex[9];
         snprintf(hex, sizeof hex, "%02X%02X%02X%02X", id->b[0], id->b[1], id->b[2], id->b[3]);
-        return intern(r, hex, 8);
+        return res_intern(r, hex, 8);
     }
     return r->s_unknown;
 }
@@ -336,7 +336,7 @@ static SymModule mod_new(Res *r, const Mod *proto)
     if (m->key == KEY_NONE) {
         m->tables = &r->empty;
         m->state = SYM_STATE_DONE;
-        m->error = intern(r, "neither path nor id known", 25);
+        m->error = res_intern(r, "neither path nor id known", 25);
         if (!m->error) return 0;
     }
     atomic_store_release_u32(&r->count, id);
@@ -373,7 +373,7 @@ static SymModule r_add_module(Symbols *s, const SymModuleDesc *d)
     os_mutex_lock(&r->reg_lock);
     bool has_id = module_id_valid(d->id_kind, d->id_len) && d->id_len <= MODULE_ID_MAX;
     bool has_path = d->path && d->path_len;
-    const char *path = has_path ? intern(r, d->path, d->path_len) : r->s_empty;
+    const char *path = has_path ? res_intern(r, d->path, d->path_len) : r->s_empty;
     SymModule id = 0;
     if (!path) goto out;
     Mod probe;
@@ -413,7 +413,7 @@ static SymModule add_cache_image(void *user, SymModule region, uint32_t index, c
     Res *r = user;
     os_mutex_lock(&r->reg_lock);
     SymModule id = 0;
-    const char *path = intern(r, ipath, ipath_len);
+    const char *path = res_intern(r, ipath, ipath_len);
     if (!path) goto out;
     Mod probe;
     memset(&probe, 0, sizeof probe);
@@ -597,7 +597,7 @@ static bool ctx_index_add(void *user, const ImgId *key, const char *path, const 
 {
     Res *r = user;
     if (r->nidx >= MAX_INDEX) return false;
-    const char *ip = intern(r, path, strlen(path));
+    const char *ip = res_intern(r, path, strlen(path));
     if (!ip) return true;
     IdxEnt *e = &r->idx[r->nidx++];
     e->key = *key;
@@ -614,7 +614,7 @@ static const char *ctx_index_find(void *user, const ImgId *key, const char **sp)
     return e->path;
 }
 
-static const char *ctx_intern(void *user, const char *s, size_t len) { return intern(user, s, len); }
+static const char *ctx_intern(void *user, const char *s, size_t len) { return res_intern(user, s, len); }
 
 static const char *ctx_intern_synthetic(void *user, const char *mname, uint64_t start)
 {
@@ -755,7 +755,7 @@ static void handle_paths(Res *r, const char *const *paths, uint32_t npaths)
             const char *sp = load_str((const char *const *)&m->debug_sp);
             want = sp && !path_listed(paths, npaths, sp);
         } else {
-            char found[PATH_CAP];
+            char found[RES_PATH_CAP];
             const char *fsp = NULL;
             want = f->find_debug(fmt_state(r, f), &c, NULL, &m->debug_key, m->debug_name, found, sizeof found, &fsp);
         }
@@ -1219,7 +1219,7 @@ static int r_add_search_path(Symbols *s, const char *path)
 {
     Res *r = (Res *)s;
     if (!path || !*path) return 0;
-    const char *p = intern(r, path, strlen(path));
+    const char *p = res_intern(r, path, strlen(path));
     if (!p) return 0;
     os_mutex_lock(&r->q_lock);
     int ok = r->npaths < MAX_PATHS && !path_listed(r->paths, r->npaths, p);
@@ -1237,7 +1237,7 @@ static int r_remove_search_path(Symbols *s, const char *path)
 {
     Res *r = (Res *)s;
     if (!path) return 0;
-    const char *p = intern(r, path, strlen(path));
+    const char *p = res_intern(r, path, strlen(path));
     if (!p) return 0;
     os_mutex_lock(&r->q_lock);
     int ok = 0;

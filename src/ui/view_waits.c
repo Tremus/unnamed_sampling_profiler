@@ -20,15 +20,15 @@
 #include "ui/view.h"
 #include "ui/waits_rank.h"
 
-enum { COL_STACK, COL_TOTAL, COL_MAX, COL_COUNT, COL_WAKERS };
+enum { WAITS_COL_STACK, WAITS_COL_TOTAL, WAITS_COL_MAX, WAITS_COL_COUNT, WAITS_COL_WAKERS };
 enum { ROW_STACK, ROW_WAKER, ROW_INTERRUPT, ROW_NOWAKE, ROW_UNKNOWN };
 enum { FRAMES_SHOWN = 3 };   /* innermost frames in a stack's label */
 
-typedef struct Row {
+typedef struct WaitsRow {
     uint8_t  kind;
     uint32_t wait;    /* the AggWaitRow */
     uint32_t waker;   /* ROW_WAKER: the AggWaker */
-} Row;
+} WaitsRow;
 
 typedef struct WaitsState {
     cui_table_sort sort;
@@ -44,18 +44,18 @@ typedef struct WaitsState {
     uint32_t       epoch;       /* the session epoch the state belongs to */
     /* per frame scratch */
     cui_tree_node *nodes;
-    Row           *rows;
+    WaitsRow           *rows;
     uint64_t      *hash;
     uint32_t       n, cap;
     WaitRank      *rank;
     uint32_t       rank_cap;
 } WaitsState;
 
-static WaitsState g_w = { .sort = { COL_TOTAL, true }, .cursor = -1 };
+static WaitsState g_w = { .sort = { WAITS_COL_TOTAL, true }, .cursor = -1 };
 
 /* ------------------------------------------------------------- open set */
 
-static uint32_t open_find(const WaitsState *s, uint64_t h)
+static uint32_t waits_open_find(const WaitsState *s, uint64_t h)
 {
     uint32_t lo = 0, hi = s->open_n;
     while (lo < hi) {
@@ -65,15 +65,15 @@ static uint32_t open_find(const WaitsState *s, uint64_t h)
     return lo;
 }
 
-static bool open_has(const WaitsState *s, uint64_t h)
+static bool waits_open_has(const WaitsState *s, uint64_t h)
 {
-    uint32_t i = open_find(s, h);
+    uint32_t i = waits_open_find(s, h);
     return i < s->open_n && s->open[i] == h;
 }
 
-static void open_add(WaitsState *s, uint64_t h)
+static void waits_open_add(WaitsState *s, uint64_t h)
 {
-    uint32_t i = open_find(s, h);
+    uint32_t i = waits_open_find(s, h);
     if (i < s->open_n && s->open[i] == h) return;
     if (s->open_n == s->open_cap) {
         uint32_t nc = s->open_cap ? s->open_cap * 2 : 256;
@@ -87,9 +87,9 @@ static void open_add(WaitsState *s, uint64_t h)
     s->open_n++;
 }
 
-static void open_remove(WaitsState *s, uint64_t h)
+static void waits_open_remove(WaitsState *s, uint64_t h)
 {
-    uint32_t i = open_find(s, h);
+    uint32_t i = waits_open_find(s, h);
     if (i >= s->open_n || s->open[i] != h) return;
     memmove(s->open + i, s->open + i + 1, (size_t)(s->open_n - i - 1) * sizeof *s->open);
     s->open_n--;
@@ -98,13 +98,13 @@ static void open_remove(WaitsState *s, uint64_t h)
 /* The open set holds only rows of the current result: when it has grown well
  * past the rows now shown, drop the hashes no top row has. One binary search
  * per top row (the set is sorted), then one compaction. */
-static void open_prune(WaitsState *s, uint32_t tops)
+static void waits_open_prune(WaitsState *s, uint32_t tops)
 {
     if (s->open_n <= 4096 || s->open_n <= 2 * tops) return;
     uint8_t *keep = calloc(s->open_n, 1);
     if (!keep) return;
     for (uint32_t j = 0; j < tops; j++) {
-        uint32_t i = open_find(s, s->hash[j]);
+        uint32_t i = waits_open_find(s, s->hash[j]);
         if (i < s->open_n && s->open[i] == s->hash[j]) keep[i] = 1;
     }
     uint32_t k = 0;
@@ -114,7 +114,7 @@ static void open_prune(WaitsState *s, uint32_t tops)
     free(keep);
 }
 
-static void state_reset(WaitsState *s)
+static void waits_state_reset(WaitsState *s)
 {
     s->open_n = 0;
     s->cursor = -1;
@@ -133,7 +133,7 @@ static uint64_t mix(uint64_t h, uint64_t v)
     return h ^ (h >> 32);
 }
 
-static uint64_t key_hash(const AggFuncKey *k)
+static uint64_t waits_key_hash(const AggFuncKey *k)
 {
     uint64_t h = mix(0x1234567ull, k->flags);
     h = mix(h, k->module);
@@ -151,7 +151,7 @@ static const AggTreeNode *wnode(const AggWaits *w, uint32_t i) { return (const A
 static const AggWaitRow *wrow(const AggWaits *w, uint32_t i) { return (const AggWaitRow *)seg_at(&w->rows, i); }
 static const AggWaker *wwaker(const AggWaits *w, uint32_t i) { return (const AggWaker *)seg_at(&w->wakers, i); }
 
-static bool selectable(const AggFuncKey *k) { return !(k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED)); }
+static bool waits_selectable(const AggFuncKey *k) { return !(k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED)); }
 
 /* The leaf function's key of a wait row, NULL when the tree has none. */
 static const AggFuncKey *leaf_key(const AggWaits *w, const AggWaitRow *r)
@@ -171,7 +171,7 @@ static uint64_t stack_hash(const AggWaits *w, const AggWaitRow *r)
     uint32_t n = r->node;
     for (uint32_t guard = 0; n < nodes && guard < 4096; guard++) {
         const AggTreeNode *tn = wnode(w, n);
-        if (tn->func != SESSION_NONE && tn->func < funcs) h = mix(h, key_hash(&wfunc(w, tn->func)->key));
+        if (tn->func != SESSION_NONE && tn->func < funcs) h = mix(h, waits_key_hash(&wfunc(w, tn->func)->key));
         n = tn->parent;
     }
     return h;
@@ -179,13 +179,13 @@ static uint64_t stack_hash(const AggWaits *w, const AggWaitRow *r)
 
 /* ---------------------------------------------------------------- labels */
 
-static const char *base_name(const char *path)
+static const char *waits_base_name(const char *path)
 {
     const char *b = strrchr(path, '/');
     return b ? b + 1 : path;
 }
 
-static const char *string_at(const ViewCtx *vc, uint32_t i)
+static const char *waits_string_at(const ViewCtx *vc, uint32_t i)
 {
     if (!i || i >= vc->snap->strings) return NULL;
     return session_string(vc->session, i)->ptr;
@@ -198,7 +198,7 @@ static void waker_label(const ViewCtx *vc, const AggWaker *k, char *buf, size_t 
     char who[96] = "";
     if (k->thread != SESSION_NONE && k->thread < vc->snap->threads) {
         const SessionThread *t = session_thread(vc->session, k->thread);
-        const char *nm = string_at(vc, atomic_load_acquire_u32(&t->name));
+        const char *nm = waits_string_at(vc, atomic_load_acquire_u32(&t->name));
         if (nm && *nm) snprintf(who, sizeof who, "%s (tid %llu)", nm, (unsigned long long)t->tid);
         else snprintf(who, sizeof who, "thread %llu", (unsigned long long)t->tid);
         if (proc == SESSION_NONE) proc = t->process;
@@ -210,8 +210,8 @@ static void waker_label(const ViewCtx *vc, const AggWaker *k, char *buf, size_t 
     }
     if (proc != SESSION_NONE && proc < vc->snap->processes) {
         const SessionProcess *p = session_process(vc->session, proc);
-        const char *path = string_at(vc, atomic_load_acquire_u32(&p->name));
-        const char *base = path ? base_name(path) : "";
+        const char *path = waits_string_at(vc, atomic_load_acquire_u32(&p->name));
+        const char *base = path ? waits_base_name(path) : "";
         if (*base) { snprintf(buf, cap, "%s in %s (pid %u)", who, base, (unsigned)p->pid); return; }
         snprintf(buf, cap, "%s in pid %u", who, (unsigned)p->pid);
         return;
@@ -247,14 +247,14 @@ static void stack_label(const ViewCtx *vc, const AggWaits *w, const AggWaitRow *
 
 /* ---------------------------------------------------------- tree build */
 
-static bool grow_nodes(WaitsState *s, uint32_t need)
+static bool waits_grow_nodes(WaitsState *s, uint32_t need)
 {
     if (need <= s->cap) return true;
     uint32_t nc = s->cap ? s->cap : 1024;
     while (nc < need) nc *= 2;
     cui_tree_node *a = realloc(s->nodes, (size_t)nc * sizeof *a);
     if (a) s->nodes = a;
-    Row *b = realloc(s->rows, (size_t)nc * sizeof *b);
+    WaitsRow *b = realloc(s->rows, (size_t)nc * sizeof *b);
     if (b) s->rows = b;
     uint64_t *c = realloc(s->hash, (size_t)nc * sizeof *c);
     if (c) s->hash = c;
@@ -275,9 +275,9 @@ static uint32_t waker_count(const AggWaits *w, const AggWaitRow *r)
     return n;
 }
 
-static int add_node(WaitsState *s, Row row, uint64_t hash, int parent, bool expandable)
+static int add_node(WaitsState *s, WaitsRow row, uint64_t hash, int parent, bool expandable)
 {
-    if (!grow_nodes(s, s->n + 1)) return -1;
+    if (!waits_grow_nodes(s, s->n + 1)) return -1;
     uint32_t id = s->n++;
     s->rows[id] = row;
     s->hash[id] = hash;
@@ -315,21 +315,21 @@ static void link_children(WaitsState *s, const AggWaits *w, int parent, uint32_t
             for (uint32_t i = 0; i < m; i++) {
                 const AggWaker *wk = wwaker(w, rk[i].idx);
                 uint64_t h = mix(mix(ph, 1), ((uint64_t)wk->thread << 32) ^ wk->process);
-                CHILD(((Row){ ROW_WAKER, wait_idx, rk[i].idx }), h);
+                CHILD(((WaitsRow){ ROW_WAKER, wait_idx, rk[i].idx }), h);
             }
             free(rk);
         }
     }
-    if (r->interrupt_wakeups) CHILD(((Row){ ROW_INTERRUPT, wait_idx, 0 }), mix(ph, 2));
-    if (r->no_wakeup) CHILD(((Row){ ROW_NOWAKE, wait_idx, 0 }), mix(ph, 3));
-    if (r->unknown_duration) CHILD(((Row){ ROW_UNKNOWN, wait_idx, 0 }), mix(ph, 4));
+    if (r->interrupt_wakeups) CHILD(((WaitsRow){ ROW_INTERRUPT, wait_idx, 0 }), mix(ph, 2));
+    if (r->no_wakeup) CHILD(((WaitsRow){ ROW_NOWAKE, wait_idx, 0 }), mix(ph, 3));
+    if (r->unknown_duration) CHILD(((WaitsRow){ ROW_UNKNOWN, wait_idx, 0 }), mix(ph, 4));
 #undef CHILD
     if (last >= 0) s->nodes[parent].flags |= CUI_TREE_OPEN;
 }
 
 /* ------------------------------------------------------------------- draw */
 
-static void cell_time(cui_ctx *ui, uint64_t ns)
+static void waits_cell_time(cui_ctx *ui, uint64_t ns)
 {
     char t[32];
     view_format_ns(ns, t, sizeof t);
@@ -396,7 +396,7 @@ void view_waits_draw(ViewCtx *vc)
     const AggWaits *w = vc->stale ? NULL : vc->waits;
 
     if (vc->stale || (vc->snap && s->epoch != vc->snap->epoch)) {   /* Clear: nothing of the old session stays */
-        state_reset(s);
+        waits_state_reset(s);
         if (vc->snap) s->epoch = vc->snap->epoch;
     }
     if (s->collapse_req) {
@@ -423,7 +423,7 @@ void view_waits_draw(ViewCtx *vc)
     uint64_t whole = 0;
     for (uint32_t i = 0; i < nrows; i++) {
         const AggWaitRow *r = wrow(w, i);
-        uint64_t key = s->sort.column == COL_MAX ? r->max_ns : s->sort.column == COL_COUNT ? r->count : r->total_ns;
+        uint64_t key = s->sort.column == WAITS_COL_MAX ? r->max_ns : s->sort.column == WAITS_COL_COUNT ? r->count : r->total_ns;
         s->rank[i] = (WaitRank){ key, r->total_ns, r->count, i };
         whole += r->total_ns;
     }
@@ -435,7 +435,7 @@ void view_waits_draw(ViewCtx *vc)
     for (uint32_t i = 0; i < nrows; i++) {
         uint32_t wi = s->rank[i].idx;
         const AggWaitRow *r = wrow(w, wi);
-        int id = add_node(s, (Row){ ROW_STACK, wi, 0 }, stack_hash(w, r), -1, has_detail(r));
+        int id = add_node(s, (WaitsRow){ ROW_STACK, wi, 0 }, stack_hash(w, r), -1, has_detail(r));
         if (id < 0) break;
         if (prev >= 0) s->nodes[prev].next_sibling = id; else root = id;
         prev = id;
@@ -445,11 +445,11 @@ void view_waits_draw(ViewCtx *vc)
 
     /* A screenshot has no pointer: it opens the heaviest stack, until the user's
      * own open set exists (never in a screenshot). */
-    if (vc->screenshot && !s->touched) open_add(s, s->hash[root]);
+    if (vc->screenshot && !s->touched) waits_open_add(s, s->hash[root]);
     for (uint32_t i = 0; i < tops; i++)
-        if ((s->nodes[i].flags & CUI_TREE_HAS_CHILDREN) && open_has(s, s->hash[i]))
+        if ((s->nodes[i].flags & CUI_TREE_HAS_CHILDREN) && waits_open_has(s, s->hash[i]))
             link_children(s, w, (int)i, s->rows[i].wait);
-    open_prune(s, tops);
+    waits_open_prune(s, tops);
 
     /* Highlight: the stack picked here, or every stack ending in a function picked elsewhere. */
     ViewState *vs = vc->state;
@@ -488,7 +488,7 @@ void view_waits_draw(ViewCtx *vc)
                          .cursor = &s->cursor, .guides = true, .row_height = 26);
     int n;
     while ((n = cui_tree_table_row(ui)) >= 0) {
-        const Row *rw = &s->rows[n];
+        const WaitsRow *rw = &s->rows[n];
         const AggWaitRow *r = wrow(w, rw->wait);
         char name[240], who[240];
         switch (rw->kind) {
@@ -497,7 +497,7 @@ void view_waits_draw(ViewCtx *vc)
             wakers_summary(vc, w, r, who, sizeof who);
             cui_tree_table_name(ui, name, NULL);
             cell_total(ui, r->total_ns, whole);
-            cell_time(ui, r->max_ns);
+            waits_cell_time(ui, r->max_ns);
             cell_count(ui, r->count);
             cui_data_grid_cell_text(ui, who);
             break;
@@ -534,10 +534,10 @@ void view_waits_draw(ViewCtx *vc)
         if (ev.load[k] >= 0 && (uint32_t)ev.load[k] < s->n) s->nodes[ev.load[k]].flags &= ~(uint32_t)CUI_TREE_LOADING;
     for (uint32_t i = 0; i < tops; i++) {
         if (!(s->nodes[i].flags & CUI_TREE_HAS_CHILDREN)) continue;
-        bool was = open_has(s, s->hash[i]);
+        bool was = waits_open_has(s, s->hash[i]);
         bool now = (s->nodes[i].flags & CUI_TREE_OPEN) != 0;
         if (was == now) continue;
-        if (now) open_add(s, s->hash[i]); else open_remove(s, s->hash[i]);
+        if (now) waits_open_add(s, s->hash[i]); else waits_open_remove(s, s->hash[i]);
         s->touched = true;
     }
     s->has_cursor = s->cursor >= 0 && s->cursor < (int)s->n;
@@ -550,7 +550,7 @@ void view_waits_draw(ViewCtx *vc)
             if (s->nodes[i].flags & CUI_TREE_SELECTED) pick = (int)i;
         if (pick >= 0 && s->rows[pick].kind == ROW_STACK) {
             const AggFuncKey *k = leaf_key(w, wrow(w, s->rows[pick].wait));
-            if (k && selectable(k)) view_select(vs, k);
+            if (k && waits_selectable(k)) view_select(vs, k);
             else view_deselect(vs);
             s->sel_path = s->hash[pick];
             s->sel_gen = vs->selection_gen;

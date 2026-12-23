@@ -9,7 +9,7 @@ typedef struct LabelSlot {
     uint8_t    used;
 } LabelSlot;
 
-static uint64_t mix(uint64_t h, uint64_t v)
+static uint64_t lc_mix(uint64_t h, uint64_t v)
 {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     h *= 0xff51afd7ed558ccdull;
@@ -18,12 +18,12 @@ static uint64_t mix(uint64_t h, uint64_t v)
 
 static uint64_t khash(const AggFuncKey *k)
 {
-    uint64_t h = mix(0x1234567ull, k->flags);
-    h = mix(h, k->module);
-    h = mix(h, k->start);
-    h = mix(h, k->inl_line);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_name);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_file);
+    uint64_t h = lc_mix(0x1234567ull, k->flags);
+    h = lc_mix(h, k->module);
+    h = lc_mix(h, k->start);
+    h = lc_mix(h, k->inl_line);
+    h = lc_mix(h, (uint64_t)(uintptr_t)k->inl_name);
+    h = lc_mix(h, (uint64_t)(uintptr_t)k->inl_file);
     return h;
 }
 

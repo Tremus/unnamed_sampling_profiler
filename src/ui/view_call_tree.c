@@ -94,7 +94,7 @@ static void open_remove(CallTreeState *s, uint64_t h)
 
 /* ---------------------------------------------------------------- hashing */
 
-static uint64_t mix(uint64_t h, uint64_t v)
+static uint64_t ct_mix(uint64_t h, uint64_t v)
 {
     h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
     h *= 0xff51afd7ed558ccdull;
@@ -103,12 +103,12 @@ static uint64_t mix(uint64_t h, uint64_t v)
 
 static uint64_t key_hash(const AggFuncKey *k)
 {
-    uint64_t h = mix(0x1234567ull, k->flags);
-    h = mix(h, k->module);
-    h = mix(h, k->start);
-    h = mix(h, k->inl_line);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_name);
-    h = mix(h, (uint64_t)(uintptr_t)k->inl_file);
+    uint64_t h = ct_mix(0x1234567ull, k->flags);
+    h = ct_mix(h, k->module);
+    h = ct_mix(h, k->start);
+    h = ct_mix(h, k->inl_line);
+    h = ct_mix(h, (uint64_t)(uintptr_t)k->inl_name);
+    h = ct_mix(h, (uint64_t)(uintptr_t)k->inl_file);
     return h;
 }
 
@@ -119,31 +119,31 @@ typedef struct SortCtx {
     cui_table_sort    sort;
     const ViewCtx    *vc;
 } SortCtx;
-static SortCtx g_sc;   /* UI thread only, set around each qsort */
+static SortCtx g_ct_sc;   /* UI thread only, set around each qsort */
 
 static const AggTreeNode *tnode(const AggProfile *p, uint32_t i) { return (const AggTreeNode *)seg_at(&p->tree, i); }
-static const AggFunction *tfunc(const AggProfile *p, uint32_t i) { return (const AggFunction *)seg_at(&p->functions, i); }
+static const AggFunction *ct_tfunc(const AggProfile *p, uint32_t i) { return (const AggFunction *)seg_at(&p->functions, i); }
 
-static int cmp_u64(uint64_t a, uint64_t b) { return a < b ? -1 : a > b ? 1 : 0; }
+static int ct_cmp_u64(uint64_t a, uint64_t b) { return a < b ? -1 : a > b ? 1 : 0; }
 
 static int sibling_cmp(const void *pa, const void *pb)
 {
     const Sib *sa = pa, *sb = pb;
     uint32_t a = sa->agg, b = sb->agg;
-    const AggTreeNode *na = tnode(g_sc.p, a), *nb = tnode(g_sc.p, b);
+    const AggTreeNode *na = tnode(g_ct_sc.p, a), *nb = tnode(g_ct_sc.p, b);
     int c = 0;
-    switch (g_sc.sort.column) {
+    switch (g_ct_sc.sort.column) {
     case COL_NAME: case COL_MODULE:
         c = strcmp(g_ct.pool + sa->label, g_ct.pool + sb->label);
         break;
-    case COL_SELF:    c = cmp_u64(na->self_ns, nb->self_ns); break;
-    case COL_SAMPLES: c = cmp_u64(na->total_samples, nb->total_samples); break;
-    default:          c = cmp_u64(na->total_ns, nb->total_ns); break;
+    case COL_SELF:    c = ct_cmp_u64(na->self_ns, nb->self_ns); break;
+    case COL_SAMPLES: c = ct_cmp_u64(na->total_samples, nb->total_samples); break;
+    default:          c = ct_cmp_u64(na->total_ns, nb->total_ns); break;
     }
-    if (g_sc.sort.descending) c = -c;
+    if (g_ct_sc.sort.descending) c = -c;
     if (c) return c;
     /* ties: heavier first, then creation order, so the order is stable */
-    c = cmp_u64(nb->total_ns, na->total_ns);
+    c = ct_cmp_u64(nb->total_ns, na->total_ns);
     if (c) return c;
     return a < b ? -1 : a > b;
 }
@@ -193,7 +193,7 @@ static int build_level(CallTreeState *s, const AggProfile *p, uint32_t parent, i
                 s->pool = pp;
                 s->pool_cap = nc;
             }
-            const AggFuncKey *key = &tfunc(p, tnode(p, c)->func)->key;
+            const AggFuncKey *key = &ct_tfunc(p, tnode(p, c)->func)->key;
             sb->label = (uint32_t)s->pool_n;
             if (s->sort.column == COL_NAME) view_func_name(s->vc, key, s->pool + s->pool_n, 200);
             else view_func_module(s->vc, key, s->pool + s->pool_n, 200);
@@ -203,7 +203,7 @@ static int build_level(CallTreeState *s, const AggProfile *p, uint32_t parent, i
     uint32_t k = s->tmp_n - base;
     if (k == 0) return -1;
     if (!by_text && (s->sort.column == COL_NAME || s->sort.column == COL_MODULE)) s->sort.column = COL_TOTAL;   /* out of memory */
-    g_sc.p = p; g_sc.sort = s->sort; g_sc.vc = s->vc;
+    g_ct_sc.p = p; g_ct_sc.sort = s->sort; g_ct_sc.vc = s->vc;
     qsort(s->tmp + base, k, sizeof *s->tmp, sibling_cmp);
 
     uint32_t first = s->n;
@@ -213,7 +213,7 @@ static int build_level(CallTreeState *s, const AggProfile *p, uint32_t parent, i
         uint32_t id = first + i;
         const AggTreeNode *n = tnode(p, a);
         s->agg[id] = a;
-        s->hash[id] = mix(parent_hash, key_hash(&tfunc(p, n->func)->key));
+        s->hash[id] = ct_mix(parent_hash, key_hash(&ct_tfunc(p, n->func)->key));
         s->nodes[id].parent = parent_idx;
         s->nodes[id].first_child = -1;
         s->nodes[id].next_sibling = i + 1 < k ? (int)(id + 1) : -1;
@@ -251,7 +251,7 @@ static void hot_open(CallTreeState *s, const AggProfile *p, uint32_t parent, uin
         const AggTreeNode *cn = tnode(p, c);
         if (cn->first_child == SESSION_NONE) continue;
         if (c != best && cn->total_ns * 5 < pn->total_ns) continue;
-        uint64_t h = mix(parent_hash, key_hash(&tfunc(p, cn->func)->key));
+        uint64_t h = ct_mix(parent_hash, key_hash(&ct_tfunc(p, cn->func)->key));
         if (*budget == 0) return;
         (*budget)--;
         open_add(s, h);
@@ -274,7 +274,7 @@ static void open_prune(CallTreeState *s, const AggProfile *p)
     while (sp) {
         PruneItem it = st[--sp];
         for (uint32_t c = tnode(p, it.agg)->first_child; c != SESSION_NONE; c = tnode(p, c)->next_sibling) {
-            uint64_t h = mix(it.hash, key_hash(&tfunc(p, tnode(p, c)->func)->key));
+            uint64_t h = ct_mix(it.hash, key_hash(&ct_tfunc(p, tnode(p, c)->func)->key));
             uint32_t i = open_find(s, h);
             if (i < s->open_n && s->open[i] == h) keep[i] = 1;
             if (tnode(p, c)->first_child == SESSION_NONE) continue;
@@ -306,7 +306,7 @@ static void view_reset(CallTreeState *s)
 
 /* -------------------------------------------------------------------- draw */
 
-static void cell_time(cui_ctx *ui, uint64_t ns, uint64_t whole)
+static void ct_cell_time(cui_ctx *ui, uint64_t ns, uint64_t whole)
 {
     char t[32], b[64];
     view_format_ns(ns, t, sizeof t);
@@ -377,7 +377,7 @@ void view_call_tree_draw(ViewCtx *vc)
     bool own = s->sel_gen == vs->selection_gen;
     if (vs->has_selected)
         for (uint32_t i = 0; i < s->n; i++) {
-            const AggFuncKey *k = &tfunc(p, tnode(p, s->agg[i])->func)->key;
+            const AggFuncKey *k = &ct_tfunc(p, tnode(p, s->agg[i])->func)->key;
             if (own ? s->hash[i] == s->sel_path : memcmp(k, &vs->selected, sizeof *k) == 0)
                 s->nodes[i].flags |= CUI_TREE_SELECTED;
         }
@@ -399,13 +399,13 @@ void view_call_tree_draw(ViewCtx *vc)
     int n;
     while ((n = cui_tree_table_row(ui)) >= 0) {
         const AggTreeNode *tn = tnode(p, s->agg[n]);
-        const AggFuncKey *key = &tfunc(p, tn->func)->key;
+        const AggFuncKey *key = &ct_tfunc(p, tn->func)->key;
         char name[200], mod[96];
         view_func_name(vc, key, name, sizeof name);
         view_func_module(vc, key, mod, sizeof mod);
         cui_tree_table_name(ui, name, NULL);
-        cell_time(ui, tn->total_ns, whole);
-        cell_time(ui, tn->self_ns, whole);
+        ct_cell_time(ui, tn->total_ns, whole);
+        ct_cell_time(ui, tn->self_ns, whole);
         char cnt[24];
         snprintf(cnt, sizeof cnt, "%u", (unsigned)tn->total_samples);
         cui_data_grid_cell_text(ui, cnt);
@@ -433,7 +433,7 @@ void view_call_tree_draw(ViewCtx *vc)
         for (uint32_t i = 0; pick < 0 && i < s->n; i++)
             if (s->nodes[i].flags & CUI_TREE_SELECTED) pick = (int)i;
         if (pick >= 0) {
-            const AggFuncKey *k = &tfunc(p, tnode(p, s->agg[pick])->func)->key;
+            const AggFuncKey *k = &ct_tfunc(p, tnode(p, s->agg[pick])->func)->key;
             if (k->flags & (AGG_FUNC_PROCESS | AGG_FUNC_TRUNCATED)) view_deselect(vs);
             else view_select(vs, k);
             s->sel_path = s->hash[pick];

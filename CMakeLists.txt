@@ -28,17 +28,34 @@ enable_testing()
 
 # The platform layer: src/base/win32 on Windows, src/base/posix elsewhere.
 # Built once as a static library that every target below links.
-set(PROF_OS_SOURCES src/base/_unity.c)
-if(PROF_OS_SOURCES)
-    add_library(prof_os STATIC ${PROF_OS_SOURCES})
-    target_include_directories(prof_os PUBLIC src)
+add_library(prof_os STATIC src/base/_unity.c)
+target_include_directories(prof_os PUBLIC src)
+if(WIN32)
+    target_link_libraries(prof_os PUBLIC advapi32)      # os_user.c, and transport_win32.c in prof_ipc
 endif()
 
-# The transport's channel per platform, used by the helper, the profiler and prof-dump.
+# The rest of src/, one static library per folder, each built from that folder's _unity.c.
+find_package(Threads REQUIRED)
+add_library(prof_ipc STATIC src/ipc/_unity.c)               # transport and the platform's channel
+target_link_libraries(prof_ipc PUBLIC prof_os)
+add_library(prof_symbols STATIC src/symbols/_unity.c)
+target_link_libraries(prof_symbols PUBLIC prof_os Threads::Threads)
+add_library(prof_session STATIC src/session/_unity.c)
+target_link_libraries(prof_session PUBLIC prof_symbols)
+
+# src/capture is split by who uses it, not by folder: the GUI needs only the process list, which
+# is listed in the programs that use it.
+add_library(prof_capture_fake STATIC src/capture/fake/_unity.c)     # the synthetic backend
+target_link_libraries(prof_capture_fake PUBLIC prof_os)
+# The ETW decoder on its own: prof_tests replays recorded ETW files with it on every platform.
+add_library(prof_etw_decode STATIC src/capture/windows/decode.c)
+target_link_libraries(prof_etw_decode PUBLIC prof_os)
 if(WIN32)
-    set(PROF_IPC_CHAN src/ipc/transport_win32.c)
-else()
-    set(PROF_IPC_CHAN src/ipc/transport_posix.c)
+    add_library(prof_capture STATIC src/capture/windows/_unity.c)   # the native backend
+    target_link_libraries(prof_capture PUBLIC prof_etw_decode rpcrt4 userenv)
+elseif(APPLE)
+    add_library(prof_capture STATIC src/capture/macos/_unity.c)
+    target_link_libraries(prof_capture PUBLIC prof_os)
 endif()
 
 # ---------------------------------------------------------------------------------------------
@@ -50,328 +67,212 @@ if(TRUE)
     set(CUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory(modules/CUI)
 
-    add_executable(profiler
-        src/ui/view_attach.c
-        src/ui/attach_list.c
-        src/ui/notices.c
-        src/capture/proclist.c
-        src/ui/main.c
-        src/ui/app.c
-        src/ui/view.c
-        src/ui/view_state.c
-        src/ui/args.c
-        src/ui/feed.c
-        src/ui/config_dir.c
-        src/ui/view_timeline.c
-        src/ui/view_call_tree.c
-        src/ui/func_label.c
-        src/ui/fmt_ns.c
-        src/ui/rate_label.c
-        src/ui/view_functions.c
-        src/ui/view_caller_callee.c
-        src/ui/view_flame.c
-        src/ui/flame_layout.c
-        src/ui/label_cache.c
-        src/ui/view_waits.c
-        src/ui/waits_rank.c
-        src/ui/view_source.c
-        src/ui/view_launch.c
-        src/ui/recents.c
-        src/ui/bundle.c
-        src/ui/filter_ids.c
-        src/ui/filter_bar.c
-        src/session/agg_resolver.c
-        src/session/agg_live.c
-        src/session/ingest.c
-        src/session/modules.c
-        src/session/aggregate_tree.c
-        src/session/aggregate_time.c
-        src/session/agg_stack.c
-        src/session/leaf_splice.c
-        src/symbols/resolver.c
-        src/symbols/image_format.c
-        src/symbols/fmt_macho.c
-        src/symbols/macho.c
-        src/symbols/dsym.c
-        src/symbols/dwarf_line.c
-        src/symbols/shared_cache.c
-        src/symbols/unwind.c
-        src/ipc/transport.c
-        ${PROF_IPC_CHAN} )
-    target_include_directories(profiler PRIVATE src)
-    target_sources(profiler PRIVATE
-        src/ui/source_file.c
-        src/ui/source_heat.c
-        src/ui/source_cache.c
-        src/ui/view_symbols.c
-        src/ui/sym_paths.c)
-    target_sources(profiler PRIVATE src/session/aggregate_source.c)
+    # All of src/ui but main.c, for the profiler, app_cycle_test and prof_tests.
+    add_library(prof_ui STATIC src/ui/_unity.c)
+    target_link_libraries(prof_ui PUBLIC cui::cui prof_session prof_ipc)
+
+    # The process list the GUI's attach picker reads (src/capture/), linked beside prof_ui.
     if(APPLE)
-        target_sources(profiler PRIVATE src/capture/macos/proclist_macos.c)
+        set(PROF_GUI_PROCLIST src/capture/proclist.c src/capture/macos/proclist_macos.c)
     else()
-        target_sources(profiler PRIVATE src/capture/proclist_none.c)
+        set(PROF_GUI_PROCLIST src/capture/proclist.c src/capture/proclist_none.c)
     endif()
-    find_package(Threads REQUIRED)
-    target_link_libraries(profiler PRIVATE cui::cui Threads::Threads)
-    if(WIN32)   # PE and PDB readers: img_fmt_pe is the native image format there (image_format.c)
-        target_sources(profiler PRIVATE
-            src/symbols/fmt_pe.c
-            src/symbols/pe.c
-            src/symbols/pdb.c
-            )
-    endif()
+
+    add_executable(profiler src/ui/main.c ${PROF_GUI_PROCLIST})
+    target_link_libraries(profiler PRIVATE prof_ui)
 
     add_executable(prof-dump
         tools/prof_dump.c
         tools/prof_report.c
-        src/ipc/transport.c
-        ${PROF_IPC_CHAN}
         )
-    target_include_directories(prof-dump PRIVATE src tools)
+    target_include_directories(prof-dump PRIVATE tools)
+    target_link_libraries(prof-dump PRIVATE prof_ipc)
 endif()
 
-# The helper and its unit test, on every platform.
+# ---------------------------------------------------------------------------------------------
+# The helper and its unit test, portable sources first, then each platform's backend.
+# ---------------------------------------------------------------------------------------------
 add_executable(profiler-helper
     src/helper/main.c
     src/helper/helper.c
-    src/ipc/transport.c
-    ${PROF_IPC_CHAN}
-    src/capture/fake/fake_backend.c
-    src/capture/fake/fake_modules.c
+    # --selftest; --selftest --fake runs it over the synthetic backend.
+    src/helper/selftest.c
+    src/capture/fake/fake_selftest.c
     )
-target_include_directories(profiler-helper PRIVATE src)
-# --selftest (src/capture/selftest.c); --selftest --fake runs it over the synthetic backend.
-target_sources(profiler-helper PRIVATE
-    src/capture/selftest.c
-    src/capture/fake/fake_selftest.c)
+target_link_libraries(profiler-helper PRIVATE prof_ipc prof_capture_fake)
+if(WIN32)
+    target_sources(profiler-helper PRIVATE
+        src/helper/windows/selfcheck_win.c
+        # --selftest's native env and workload (named code sections, timeBeginPeriod), launched from
+        # an unelevated explorer.exe found with the attach picker's process list.
+        src/helper/windows/selftest_windows.c
+        src/capture/windows/proclist_win32.c
+        src/capture/proclist.c
+        )
+    target_link_libraries(profiler-helper PRIVATE prof_capture winmm)
+elseif(APPLE)
+    target_sources(profiler-helper PRIVATE
+        src/helper/macos/selfcheck.c
+        # --selftest's native env and workload.
+        src/helper/macos/selftest_macos.c
+        )
+    target_link_libraries(profiler-helper PRIVATE prof_capture)
+    # The copy of the helper that refuses debuggers (hardened runtime, ad hoc, no get-task-allow)
+    # for --selftest's attach case.
+    add_custom_command(TARGET profiler-helper POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:profiler-helper> $<TARGET_FILE_DIR:profiler-helper>/profiler-selftest-hardened
+        COMMAND codesign -s - -f -o runtime $<TARGET_FILE_DIR:profiler-helper>/profiler-selftest-hardened
+        VERBATIM)
+endif()
 add_test(NAME helper_selftest_fake COMMAND profiler-helper --selftest --fake)
 
-add_executable(helper_unit_test
-    tests/test_helper_unit.c
-    src/ipc/transport.c
-    ${PROF_IPC_CHAN} src/capture/fake/fake_backend.c
-    src/capture/fake/fake_modules.c
-    )
-target_include_directories(helper_unit_test PRIVATE src)
+add_executable(helper_unit_test tests/test_helper_unit.c)
+target_link_libraries(helper_unit_test PRIVATE prof_ipc prof_capture_fake)
 add_test(NAME helper_unit_test COMMAND helper_unit_test)
-if(WIN32)
-    foreach(t profiler-helper helper_unit_test)
-        target_link_libraries(${t} PRIVATE prof_os advapi32)
-    endforeach()
-endif()
 
 # ---------------------------------------------------------------------------------------------
-# prof_tests: portable sources and tests first, then per-platform lists. The test table in
-# tests/test_main.c has the matching per-OS entries.
+# prof_tests: every unit test in one executable, portable sources first, then each platform's.
+# The test table in tests/test_main.c has the matching per-OS entries.
 # ---------------------------------------------------------------------------------------------
 add_executable(prof_tests
     tests/test_main.c
+    # The headers compile on their own; test_os_headers also checks every signature.
     tests/test_capture_headers.c
     tests/test_session_header.c
-    )
-target_include_directories(prof_tests PRIVATE src)
-target_sources(prof_tests PRIVATE tests/test_symbols_header.c)
-# The platform layer's headers compile on their own; test_os_headers also checks every signature.
-target_sources(prof_tests PRIVATE
+    tests/test_symbols_header.c
     tests/test_os_headers.c
-    tests/test_os.c)
-if(WIN32)
-    # Test hooks that keep windows.h out of test_os.c; not part of prof_os.
-    target_sources(prof_tests PRIVATE tests/win32_hooks.c)
-    target_link_libraries(prof_tests PRIVATE shell32)   # CommandLineToArgvW
-endif()
-target_sources(prof_tests PRIVATE
-    src/session/modules.c
-    tests/test_modules.c)
-target_sources(prof_tests PRIVATE
-    src/symbols/dwarf_line.c
-    tests/test_dwarf_line.c)
-# The symbol readers are parsers and build everywhere; their own tests are macOS-only (below).
-target_sources(prof_tests PRIVATE
-    src/symbols/shared_cache.c
-    src/symbols/macho.c
-    src/symbols/dsym.c
-    src/symbols/pe.c
+    tests/test_os.c
+    # Symbols (prof_symbols). Most of the readers' tests are macOS-only.
+    tests/test_dwarf_line.c
     tests/test_pe.c
-    src/symbols/pdb.c
     tests/test_pdb.c
-    )
-target_sources(prof_tests PRIVATE
-    src/symbols/resolver.c
-    src/symbols/image_format.c
-    src/symbols/fmt_macho.c
-    src/symbols/unwind.c
-    src/session/leaf_splice.c
+    # Session (prof_session)
+    tests/test_modules.c
+    tests/test_module_key.c
     tests/test_leaf_splice.c
-    )
-target_sources(prof_tests PRIVATE tests/test_module_key.c)   # Module-id keys, portable
-target_sources(prof_tests PRIVATE
-    src/capture/fake/fake_backend.c
-    src/capture/fake/fake_modules.c
-    tests/test_fake_backend.c
-    )
-target_sources(prof_tests PRIVATE
-    src/session/ingest.c
     tests/test_ingest.c
-    )
-target_sources(prof_tests PRIVATE
-    src/session/aggregate_tree.c
     tests/test_aggregate_tree.c
     tests/test_agg_filters.c
-    src/session/agg_resolver.c
-    tests/test_agg_resolver.c)
-target_sources(prof_tests PRIVATE
-    src/session/agg_stack.c
-    src/session/aggregate_time.c
+    tests/test_agg_resolver.c
     tests/test_aggregate_time.c
-    )
-target_sources(prof_tests PRIVATE
+    tests/test_agg_live.c
     tests/test_growth.c
     tests/test_bench.c
-    )
-target_sources(prof_tests PRIVATE
-    src/session/agg_live.c
-    tests/test_agg_live.c
-    )
-target_sources(prof_tests PRIVATE src/session/aggregate_source.c)
-target_sources(prof_tests PRIVATE
-    src/ui/view_state.c
-    src/ui/config_dir.c
-    src/ui/args.c
-    tests/test_view_state.c
-    src/ui/recents.c
-    tests/test_recents.c
-    tests/test_launch_args.c
-    src/ui/bundle.c
-    )
-if(APPLE)
-    target_sources(prof_tests PRIVATE tests/test_bundle.c)   # bundles are macOS only
-endif()
-target_compile_definitions(prof_tests PRIVATE "BUNDLE_FIXTURE_DIR=\"${CMAKE_SOURCE_DIR}/tests/fixtures\"")
-target_sources(prof_tests PRIVATE
-    src/ui/attach_list.c
-    src/ui/notices.c
-    src/capture/proclist.c
-    tests/test_t4c.c
-    )
-target_sources(prof_tests PRIVATE
-    src/ui/rate_label.c
-    tests/test_rate_label.c
-    src/ui/fmt_ns.c
-    tests/test_fmt_ns.c
-    src/ui/flame_layout.c
-    src/ui/label_cache.c
-    tests/test_flame_layout.c
-    src/ui/waits_rank.c
-    tests/test_waits_rank.c
-    )
-target_sources(prof_tests PRIVATE
-    src/ui/source_file.c
-    src/ui/source_heat.c
-    src/ui/source_cache.c
-    tests/test_source.c
-    )
-target_sources(prof_tests PRIVATE
-    src/ui/filter_ids.c
-    tests/test_filter.c
-    )
-target_sources(prof_tests PRIVATE
-    src/ui/sym_paths.c
-    tests/test_sym_paths.c
-    )
-target_sources(prof_tests PRIVATE
-    src/capture/selftest.c
+    # Capture: the fake backend (prof_capture_fake), the selftest over it, and the ETW decoder
+    # (prof_etw_decode) and replay format (plain C; build/etw_1k.raw replays where present).
     src/capture/fake/fake_selftest.c
-    tests/test_selftest.c
-    )
-# The ETW decoder and replay format are plain C; build/etw_1k.raw replays where present.
-target_sources(prof_tests PRIVATE
-    src/capture/windows/decode.c
+    src/capture/proclist.c
     tests/capture/windows/etw_raw.c
     tests/capture/windows/test_decode.c
+    tests/test_fake_backend.c
+    tests/test_selftest.c
+    # The transport (prof_ipc), the helper over a real connection, and its selftest.
+    src/helper/helper.c
+    src/helper/selftest.c
+    tests/test_transport.c
+    tests/test_helper.c
+    # UI logic (prof_ui)
+    tests/test_view_state.c
+    tests/test_recents.c
+    tests/test_launch_args.c
+    tests/test_t4c.c
+    tests/test_rate_label.c
+    tests/test_fmt_ns.c
+    tests/test_flame_layout.c
+    tests/test_waits_rank.c
+    tests/test_source.c
+    tests/test_filter.c
+    tests/test_sym_paths.c
+    tests/test_feed.c
+    # prof-dump
+    tools/prof_report.c
+    tests/test_prof_dump.c
     )
-target_compile_definitions(prof_tests PRIVATE "ETWRAW_DIR=\"${CMAKE_BINARY_DIR}\"")
-# The transport, portable half and the platform's channel.
+target_include_directories(prof_tests PRIVATE tools)
+target_compile_definitions(prof_tests PRIVATE
+    "BUNDLE_FIXTURE_DIR=\"${CMAKE_SOURCE_DIR}/tests/fixtures\""
+    "ETWRAW_DIR=\"${CMAKE_BINARY_DIR}\""
+    "HELPER_PATH=\"$<TARGET_FILE:profiler-helper>\""
+    "PROF_DUMP_PATH=\"$<TARGET_FILE:prof-dump>\"")
+add_dependencies(prof_tests profiler-helper prof-dump)
+target_link_libraries(prof_tests PRIVATE prof_ui prof_capture_fake prof_etw_decode)
+
 if(WIN32)
     target_sources(prof_tests PRIVATE
-        src/ipc/transport.c
-        src/ipc/transport_win32.c
-        tests/test_transport.c
-    )
+        # Test hooks that keep windows.h out of test_os.c; not part of prof_os.
+        tests/win32_hooks.c
+        src/capture/windows/proclist_win32.c
+        tests/test_t4c_win.c
+        # The PE format in the resolver, and the DbgHelp oracle test that reads sym_fixture's PDB.
+        tests/test_fmt_pe.c
+        tests/dbghelp_oracle.c
+        tests/test_sym_fixture.c
+        # The native backend (prof_capture): the ETW session layer over a fake EtwSys and the real
+        # layer, launch held, attach and belongs tested unelevated, and the backend over a fake EtwSys.
+        tests/capture/windows/test_etw_session.c
+        tests/capture/windows/test_win_proc.c
+        tests/capture/windows/test_windows_backend.c
+        )
+    target_include_directories(prof_tests PRIVATE tests)
+    target_compile_definitions(prof_tests PRIVATE
+        "SYM_FIXTURE_EXE=\"$<TARGET_FILE:sym_fixture>\""
+        "SYM_FIXTURE_PDB=\"$<TARGET_PDB_FILE:sym_fixture>\""
+        "SYM_FIXTURE_DIR=\"${CMAKE_SOURCE_DIR}/tests\"")
+    add_dependencies(prof_tests sym_fixture)
+    target_link_libraries(prof_tests PRIVATE prof_capture shell32 dbghelp)
+elseif(APPLE)
+    target_sources(prof_tests PRIVATE
+        src/capture/macos/proclist_macos.c
+        tests/test_bundle.c   # bundles are macOS only
+        # The symbol readers' tests, and prof-symcheck run over the spike targets.
+        tests/test_shared_cache.c
+        tests/test_macho.c
+        tests/test_dsym.c
+        tests/test_resolver.c
+        tests/test_unwind.c
+        tests/test_symcheck.c
+        # The kdebug backend (prof_capture) over a fake system layer, its decoders, and recorded
+        # traces (build/trace_*.kdraw) replayed where present.
+        tests/capture/macos/kdraw_replay.c
+        tests/capture/macos/test_macos_backend.c
+        tests/capture/macos/test_decode.c
+        tests/capture/macos/test_decode_dyld.c
+        tests/capture/macos/test_mac_images.c
+        tests/capture/macos/test_launch.c
+        tests/capture/macos/test_proc_info.c
+        tests/test_module_events.c
+        tests/test_prof_report.c   # replays a kdebug capture
+        )
+    target_compile_definitions(prof_tests PRIVATE
+        "KDRAW_DIR=\"${CMAKE_BINARY_DIR}\""
+        "SPIKE_INLINE_PATH=\"$<TARGET_FILE:spike_inline>\""
+        "SPIKE_TARGET_PATH=\"$<TARGET_FILE:spike_target>\""
+        "PROF_SYMCHECK_PATH=\"$<TARGET_FILE:prof-symcheck>\"")
+    add_dependencies(prof_tests spike_target spike_inline prof-symcheck)
+    target_link_libraries(prof_tests PRIVATE prof_capture)
 else()
     target_sources(prof_tests PRIVATE
-        src/ipc/transport.c
-        src/ipc/transport_posix.c
-        tests/test_transport.c
-    )
-endif()
-if(TARGET prof_os)
-    target_link_libraries(prof_tests PRIVATE prof_os)
+        src/capture/proclist_none.c
+        tests/test_prof_report.c   # replays a kdebug capture
+        )
 endif()
 add_test(NAME prof_tests COMMAND prof_tests)
 
-# The helper over a real connection (every platform).
-target_sources(prof_tests PRIVATE
-    src/helper/helper.c
-    tests/test_helper.c
-    )
-add_dependencies(prof_tests profiler-helper)
-target_compile_definitions(prof_tests PRIVATE "HELPER_PATH=\"$<TARGET_FILE:profiler-helper>\"")
-
-# The feed and prof-dump tests (every platform; test_prof_report replays a kdebug capture, so not on Windows).
-if(TRUE)
-    target_sources(prof_tests PRIVATE
-        src/ui/feed.c
-        tests/test_feed.c
-        )
-    target_sources(prof_tests PRIVATE
-        tests/test_prof_dump.c
-        tools/prof_report.c
-        )
-    if(NOT WIN32)
-        target_sources(prof_tests PRIVATE tests/test_prof_report.c)
-    endif()
-    target_include_directories(prof_tests PRIVATE tools)
-    add_dependencies(prof_tests prof-dump)
-    target_compile_definitions(prof_tests PRIVATE "PROF_DUMP_PATH=\"$<TARGET_FILE:prof-dump>\"")
-endif()
-
-# Per-platform sources of the portable tests.
-if(APPLE)
-    target_sources(prof_tests PRIVATE src/capture/macos/proclist_macos.c)
-elseif(WIN32)
-    target_sources(prof_tests PRIVATE
-        src/capture/windows/proclist_win32.c
-        tests/test_t4c_win.c
-        )
-else()
-    target_sources(prof_tests PRIVATE src/capture/proclist_none.c)
-endif()
-
 # Incremental folding and worker rebuilds again under ThreadSanitizer.
 if(NOT MSVC)
+    # Its own copy of session, symbols and the fake backend (not the libraries), so they are
+    # instrumented too.
     add_executable(agg_live_tsan
         tests/test_agg_live.c
-        src/session/agg_live.c
-        src/session/ingest.c
-        src/session/modules.c
-        src/session/aggregate_tree.c
-        src/session/aggregate_time.c
-        src/session/agg_stack.c
-        src/session/leaf_splice.c
-        src/capture/fake/fake_backend.c
-        src/capture/fake/fake_modules.c
+        src/session/_unity.c
+        src/symbols/_unity.c
+        src/capture/fake/_unity.c
         )
     target_include_directories(agg_live_tsan PRIVATE src)
-    target_sources(agg_live_tsan PRIVATE src/session/aggregate_source.c)
     target_compile_definitions(agg_live_tsan PRIVATE AGG_LIVE_TEST_MAIN)
     target_compile_options(agg_live_tsan PRIVATE -fsanitize=thread -g)
     target_link_options(agg_live_tsan PRIVATE -fsanitize=thread)
-    find_package(Threads REQUIRED)
-    target_link_libraries(agg_live_tsan PRIVATE Threads::Threads)
-    if(TARGET prof_os)
-        target_link_libraries(agg_live_tsan PRIVATE prof_os)
-    endif()
+    target_link_libraries(agg_live_tsan PRIVATE prof_os Threads::Threads)
     add_test(NAME agg_live_tsan COMMAND agg_live_tsan)
 endif()
 
@@ -401,149 +302,33 @@ if(WIN32)
     add_executable(launch_probe tools/spike/launch_probe.c)
     target_link_libraries(launch_probe PRIVATE advapi32 userenv)
 
-    # The symbol fixture (known functions, same-named statics, an inline chain, its own section) and
-    # the DbgHelp oracle test that reads its PDB.
+    # The symbol fixture (known functions, same-named statics, an inline chain, its own section)
+    # whose PDB prof_tests' DbgHelp oracle test reads.
     add_executable(sym_fixture
         tests/sym_fixture_a.c
         tests/sym_fixture_b.c
         )
     target_compile_options(sym_fixture PRIVATE /Zi /O2)
     target_link_options(sym_fixture PRIVATE /DEBUG)
-    add_dependencies(prof_tests sym_fixture)
-    target_sources(prof_tests PRIVATE
-        tests/dbghelp_oracle.c
-        tests/test_sym_fixture.c
-        )
-    target_include_directories(prof_tests PRIVATE tests)
-    target_compile_definitions(prof_tests PRIVATE
-        "SYM_FIXTURE_EXE=\"$<TARGET_FILE:sym_fixture>\""
-        "SYM_FIXTURE_PDB=\"$<TARGET_PDB_FILE:sym_fixture>\""
-        "SYM_FIXTURE_DIR=\"${CMAKE_SOURCE_DIR}/tests\"")
-    target_link_libraries(prof_tests PRIVATE dbghelp)
 
-    # The PE format in the resolver (Windows only), its test and prof-symcheck, which compares the
-    # resolver with DbgHelp for every function of a binary.
-    target_sources(prof_tests PRIVATE
-        src/symbols/fmt_pe.c
-        tests/test_fmt_pe.c
-        )
+    # prof-symcheck compares the resolver with DbgHelp for every function of a binary.
     add_executable(prof-symcheck
         tools/prof_symcheck.c
         tests/dbghelp_oracle.c
-        src/symbols/resolver.c
-        src/symbols/image_format.c
-        src/symbols/fmt_pe.c
-        src/symbols/fmt_macho.c
-        src/symbols/pe.c
-        src/symbols/pdb.c
-        src/symbols/macho.c
-        src/symbols/dsym.c
-        src/symbols/dwarf_line.c
-        src/symbols/shared_cache.c
-        src/symbols/unwind.c
         )
-    target_include_directories(prof-symcheck PRIVATE src tests)
-    target_link_libraries(prof-symcheck PRIVATE prof_os dbghelp)
+    target_include_directories(prof-symcheck PRIVATE tests)
+    target_link_libraries(prof-symcheck PRIVATE prof_symbols dbghelp)
     add_test(NAME symcheck_sym_fixture COMMAND prof-symcheck $<TARGET_FILE:sym_fixture>)
     add_test(NAME symcheck_spike_target COMMAND prof-symcheck $<TARGET_FILE:spike_target>)
-
-    # The ETW session layer, its fake-EtwSys tests, and the real layer (built here until the helper is).
-    target_sources(prof_tests PRIVATE
-        src/capture/windows/etw_session.c
-        tests/capture/windows/test_etw_session.c
-        src/capture/windows/etw_sys_win32.c
-        )
-    target_link_libraries(prof_tests PRIVATE advapi32 rpcrt4)
-
-    # Launch held, attach and belongs (src/capture/windows/win_proc.c), tested unelevated.
-    target_sources(prof_tests PRIVATE
-        src/capture/windows/win_proc.c
-        tests/capture/windows/test_win_proc.c
-        )
-    target_link_libraries(prof_tests PRIVATE userenv)
-
-    # The backend over the three (src/capture/windows/windows_backend.c), its tests over a fake
-    # EtwSys, and the native backend and --selfcheck in the helper.
-    target_sources(prof_tests PRIVATE
-        src/capture/windows/windows_backend.c
-        tests/capture/windows/test_windows_backend.c)
-    target_sources(profiler-helper PRIVATE
-        src/capture/windows/windows_backend.c
-        src/capture/windows/selfcheck_win.c
-        src/capture/windows/etw_session.c
-        src/capture/windows/etw_sys_win32.c
-        src/capture/windows/decode.c
-        src/capture/windows/win_proc.c
-        )
-    target_link_libraries(profiler-helper PRIVATE rpcrt4 userenv)
-    # --selftest's native env and workload (named code sections, timeBeginPeriod), launched from an
-    # unelevated explorer.exe found with the attach picker's process list.
-    target_sources(profiler-helper PRIVATE
-        src/capture/windows/selftest_windows.c
-        src/capture/windows/proclist_win32.c
-        src/capture/proclist.c
-        )
-    target_link_libraries(profiler-helper PRIVATE winmm)
 endif()
 
 # ---------------------------------------------------------------------------------------------
-# macOS: everything under src/capture/macos/, the Mach-O tests, the spike targets.
+# macOS: the kperf spike, the spike targets, and the TSan and symcheck tools over them.
 # ---------------------------------------------------------------------------------------------
 if(APPLE)
-    target_sources(prof_tests PRIVATE tests/test_shared_cache.c)
-    target_sources(prof_tests PRIVATE tests/test_macho.c tests/test_dsym.c)
-    target_sources(prof_tests PRIVATE
-        tests/test_resolver.c
-        tests/test_unwind.c
-        tests/capture/macos/kdraw_replay.c
-        )
-    target_sources(prof_tests PRIVATE
-        src/capture/macos/kd_session.c
-        src/capture/macos/macos_backend.c
-        src/capture/macos/decode.c
-        tests/capture/macos/test_macos_backend.c
-        )
-    target_sources(prof_tests PRIVATE tests/capture/macos/test_decode.c)
-    target_sources(prof_tests PRIVATE
-        src/capture/macos/decode_dyld.c
-        tests/capture/macos/test_decode_dyld.c
-        tests/test_module_events.c
-        )
-    target_sources(profiler-helper PRIVATE src/capture/macos/decode_dyld.c)
-    target_compile_definitions(prof_tests PRIVATE "KDRAW_DIR=\"${CMAKE_BINARY_DIR}\"")
-
-    target_sources(profiler-helper PRIVATE src/capture/macos/mac_images.c)
-    target_sources(prof_tests PRIVATE
-        src/capture/macos/mac_images.c
-        tests/capture/macos/test_mac_images.c
-        )
-    target_sources(profiler-helper PRIVATE src/capture/macos/mac_proc.c)
-    target_sources(prof_tests PRIVATE
-        src/capture/macos/mac_proc.c
-        tests/capture/macos/test_launch.c
-        )
-    target_sources(prof_tests PRIVATE
-        src/capture/macos/kd_sys_macos.c
-        tests/capture/macos/test_proc_info.c
-        )
-    target_sources(profiler-helper PRIVATE
-        src/capture/macos/kd_sys_macos.c
-        src/capture/macos/kd_session.c
-        src/capture/macos/macos_backend.c
-        src/capture/macos/decode.c
-        src/capture/macos/selfcheck.c
-        )
-    # The selftest's native env and workload, and the copy of the helper that refuses
-    # debuggers (hardened runtime, ad hoc, no get-task-allow) for its attach case.
-    target_sources(profiler-helper PRIVATE src/capture/macos/selftest_macos.c)
-    add_custom_command(TARGET profiler-helper POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:profiler-helper> $<TARGET_FILE_DIR:profiler-helper>/profiler-selftest-hardened
-        COMMAND codesign -s - -f -o runtime $<TARGET_FILE_DIR:profiler-helper>/profiler-selftest-hardened
-        VERBATIM)
     add_executable(kperf_spike tools/spike/kperf_spike.c)
     add_executable(spike_target tools/spike/target.c)
     target_compile_options(spike_target PRIVATE -O1 -fno-inline)
-    find_package(Threads REQUIRED)
     target_link_libraries(spike_target PRIVATE Threads::Threads m)
     add_executable(spike_inline tools/spike/target.c)
     target_compile_options(spike_inline PRIVATE -O2 -g)
@@ -551,94 +336,48 @@ if(APPLE)
     add_executable(overhead_target tools/overhead_target.c)
     target_compile_options(overhead_target PRIVATE -O2)
     target_link_libraries(overhead_target PRIVATE Threads::Threads m)
-    add_dependencies(prof_tests spike_target spike_inline)
-    target_compile_definitions(prof_tests PRIVATE "SPIKE_INLINE_PATH=\"$<TARGET_FILE:spike_inline>\"")
-    target_compile_definitions(prof_tests PRIVATE "SPIKE_TARGET_PATH=\"$<TARGET_FILE:spike_target>\"")
-    # The resolver's tests again under ThreadSanitizer.
+    # The resolver's tests again under ThreadSanitizer, over its own instrumented copy of symbols.
     add_executable(resolver_tsan
         tests/test_resolver.c
-        src/symbols/resolver.c
-        src/symbols/image_format.c
-        src/symbols/fmt_macho.c
-        src/symbols/macho.c
-        src/symbols/dsym.c
-        src/symbols/dwarf_line.c
-        src/symbols/shared_cache.c
-        src/symbols/unwind.c
+        src/symbols/_unity.c
         )
-    target_include_directories(resolver_tsan PRIVATE
-src)
+    target_include_directories(resolver_tsan PRIVATE src)
     target_compile_definitions(resolver_tsan PRIVATE RESOLVER_TEST_MAIN "SPIKE_INLINE_PATH=\"$<TARGET_FILE:spike_inline>\"" "SPIKE_TARGET_PATH=\"$<TARGET_FILE:spike_target>\"")
     target_compile_options(resolver_tsan PRIVATE -fsanitize=thread -g)
     target_link_options(resolver_tsan PRIVATE -fsanitize=thread)
+    target_link_libraries(resolver_tsan PRIVATE prof_os Threads::Threads)
     add_dependencies(resolver_tsan spike_target spike_inline)
-    add_executable(prof-symcheck
-        tools/prof_symcheck.c
-        src/symbols/resolver.c
-        src/symbols/image_format.c
-        src/symbols/fmt_macho.c
-        src/symbols/macho.c
-        src/symbols/dsym.c
-        src/symbols/dwarf_line.c
-        src/symbols/shared_cache.c
-        src/symbols/unwind.c
-        )
-    target_include_directories(prof-symcheck PRIVATE
-src)
-    target_sources(prof_tests PRIVATE tests/test_symcheck.c)
-    add_dependencies(prof_tests prof-symcheck)
-    target_compile_definitions(prof_tests PRIVATE "PROF_SYMCHECK_PATH=\"$<TARGET_FILE:prof-symcheck>\"")
+    add_executable(prof-symcheck tools/prof_symcheck.c)
+    target_link_libraries(prof-symcheck PRIVATE prof_symbols)
     add_test(NAME resolver_tsan COMMAND resolver_tsan)
 endif()
 
-# Link the platform layer into every other executable that uses it.
-if(TARGET prof_os AND NOT WIN32)
-    foreach(t profiler profiler-helper prof-dump helper_unit_test resolver_tsan prof-symcheck)
-        if(TARGET ${t})
-            target_link_libraries(${t} PRIVATE prof_os)
-        endif()
-    endforeach()
-endif()
-if(WIN32)
-    foreach(t profiler prof-dump)
-        target_link_libraries(${t} PRIVATE prof_os advapi32)
-    endforeach()
-endif()
-
 # ---------------------------------------------------------------------------------------------
-# Captures one after the other in one App (fake helper), plain and under ThreadSanitizer.
-# Built from the profiler's own sources (all but main.c), so both follow the profiler's list.
+# Captures one after the other in one App (fake helper), plain and under ThreadSanitizer: the
+# profiler without its main.c. The TSan one compiles its own instrumented copy of the libraries.
 # ---------------------------------------------------------------------------------------------
 if(TRUE)
-    get_target_property(PROFILER_SOURCES profiler SOURCES)
-    list(REMOVE_ITEM PROFILER_SOURCES src/ui/main.c)
     add_executable(app_cycle_test
         tests/test_app_cycle.c
-        ${PROFILER_SOURCES})
-    target_include_directories(app_cycle_test PRIVATE src)
-    target_link_libraries(app_cycle_test PRIVATE cui::cui Threads::Threads)
+        ${PROF_GUI_PROCLIST})
+    target_link_libraries(app_cycle_test PRIVATE prof_ui)
     target_compile_definitions(app_cycle_test PRIVATE "HELPER_PATH=\"$<TARGET_FILE:profiler-helper>\"")
     add_dependencies(app_cycle_test profiler-helper)
-    if(TARGET prof_os)
-        target_link_libraries(app_cycle_test PRIVATE prof_os)
-    endif()
-    if(WIN32)
-        target_link_libraries(app_cycle_test PRIVATE advapi32)
-    endif()
     add_test(NAME app_cycle_test COMMAND app_cycle_test)
     if(NOT MSVC)
         add_executable(app_cycle_tsan
             tests/test_app_cycle.c
-            ${PROFILER_SOURCES})
+            ${PROF_GUI_PROCLIST}
+            src/ui/_unity.c
+            src/session/_unity.c
+            src/symbols/_unity.c
+            src/ipc/_unity.c)
         target_include_directories(app_cycle_tsan PRIVATE src)
-        target_link_libraries(app_cycle_tsan PRIVATE cui::cui Threads::Threads)
+        target_link_libraries(app_cycle_tsan PRIVATE prof_os cui::cui Threads::Threads)
         target_compile_definitions(app_cycle_tsan PRIVATE "HELPER_PATH=\"$<TARGET_FILE:profiler-helper>\"")
         target_compile_options(app_cycle_tsan PRIVATE -fsanitize=thread -g)
         target_link_options(app_cycle_tsan PRIVATE -fsanitize=thread)
         add_dependencies(app_cycle_tsan profiler-helper)
-        if(TARGET prof_os)
-            target_link_libraries(app_cycle_tsan PRIVATE prof_os)
-        endif()
         add_test(NAME app_cycle_tsan COMMAND app_cycle_tsan)
     endif()
 endif()

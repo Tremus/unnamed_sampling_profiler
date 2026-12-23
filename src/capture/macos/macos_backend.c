@@ -70,7 +70,7 @@ static void compact(MacBackend *m)
 
 static size_t queued(const MacBackend *m) { return m->out_len - m->out_off; }
 
-static void put(MacBackend *m, const void *rec, size_t size)
+static void backend_put(MacBackend *m, const void *rec, size_t size)
 {
     uint8_t *p = m->out + m->out_len;
     memcpy(p, rec, size);
@@ -115,11 +115,11 @@ static void sink_emit(void *ctx, const RecordHeader *rec)
         l.count = m->dropped;
         l.cpu = UINT32_MAX;
         l.flags = LOST_IN_HELPER | LOST_COUNT_KNOWN;
-        put(m, &l, sizeof l);
+        backend_put(m, &l, sizeof l);
         m->dropped = 0;
         m->dropped_ns = 0;
     }
-    put(m, rec, rec->size);
+    backend_put(m, rec, rec->size);
 }
 
 /* ------------------------------------------------- records made up here */

@@ -8,7 +8,7 @@
 #include "symbols/symbols.h"
 #include "ui/config_dir.h"
 
-#define HEADER "profiler-symbol-paths 1"
+#define SP_HEADER "profiler-symbol-paths 1"
 #define FILE_MAX (SYM_PATHS_MAX * (SYM_PATH_LEN + 1u) + 64u)
 
 const char *sym_path_status_text(SymPathStatus s)
@@ -182,7 +182,7 @@ bool sym_paths_remove(SymPathList *l, uint32_t index)
 size_t sym_paths_format(const SymPathList *l, char *buf, size_t cap)
 {
     size_t len = 0;
-    const char *h = HEADER "\n";
+    const char *h = SP_HEADER "\n";
     size_t hl = strlen(h);
     if (len + hl < cap) memcpy(buf + len, h, hl);
     len += hl;
@@ -201,8 +201,8 @@ size_t sym_paths_format(const SymPathList *l, char *buf, size_t cap)
 bool sym_paths_parse(SymPathList *l, const char *text)
 {
     l->count = 0;
-    size_t hl = strlen(HEADER);
-    if (strncmp(text, HEADER, hl) != 0 || (text[hl] != '\n' && text[hl] != '\r' && text[hl] != 0)) return false;
+    size_t hl = strlen(SP_HEADER);
+    if (strncmp(text, SP_HEADER, hl) != 0 || (text[hl] != '\n' && text[hl] != '\r' && text[hl] != 0)) return false;
     const char *p = text + hl;
     while (*p) {
         while (*p == '\n' || *p == '\r') p++;

@@ -2,7 +2,7 @@
  * the Backend interface and the event stream. Fixed tables: this is a
  * diagnostic, a full table is counted and reported, never grown. */
 #define _POSIX_C_SOURCE 200809L
-#include "capture/selftest.h"
+#include "helper/selftest.h"
 
 #include <stdarg.h>
 #include <stdlib.h>

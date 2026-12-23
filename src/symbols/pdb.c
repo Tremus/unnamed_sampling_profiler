@@ -27,7 +27,7 @@
 #define MAX_SECTIONS   256u            /* the loader's limit is 96 */
 #define MAX_FUNCS      (1u << 23)
 #define MAX_LINES      (1u << 26)
-#define MAX_FILES      (1u << 22)
+#define PDB_MAX_FILES      (1u << 22)
 #define NO_FILE        UINT32_MAX
 #define NO_STREAM      0xFFFFu
 #define BACK_WALK      8u              /* entries looked at behind the bisect hit (folded or overlapping) */
@@ -106,7 +106,7 @@ typedef struct {
     Arena          isites, iranges, iprocs;     /* inline tables while they grow; copied to Pdb._misc */
 } Msf;
 
-static PdbError src_read(const Msf *m, uint64_t off, void *dst, size_t n) {
+static PdbError pdb_src_read(const Msf *m, uint64_t off, void *dst, size_t n) {
     if (n == 0) return PDB_OK;
     if (!in_range(m->size, off, n)) return PDB_ERR_TRUNCATED;
     if (m->mem) {
@@ -127,7 +127,7 @@ static PdbError read_blocks(const Msf *m, const uint8_t *bl, uint64_t nb, uint64
         while (k + run < nb && rd32(bl + 4 * (k + run)) == b0 + run) run++;
         uint64_t want = run * m->bs;
         if (want > nbytes - done) want = nbytes - done;
-        PdbError e = src_read(m, b0 * m->bs, dst + done, (size_t)want);
+        PdbError e = pdb_src_read(m, b0 * m->bs, dst + done, (size_t)want);
         if (e != PDB_OK) return e;
         done += want;
         k += run;
@@ -139,7 +139,7 @@ static PdbError msf_open(Msf *m) {
     static const uint8_t magic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a" "DS\0\0\0";
     uint8_t h[56];
     size_t want = m->size < sizeof h ? (size_t)m->size : sizeof h;
-    PdbError e = src_read(m, 0, h, want);
+    PdbError e = pdb_src_read(m, 0, h, want);
     if (e != PDB_OK) return e;
     if (memcmp(h, magic, want < 32 ? want : 32) != 0) return PDB_ERR_FORMAT;
     if (want < sizeof h) return PDB_ERR_TRUNCATED;
@@ -158,7 +158,7 @@ static PdbError msf_open(Msf *m) {
     m->budget = m->size;
 
     uint8_t map[32768];
-    e = src_read(m, (uint64_t)mapaddr * bs, map, (size_t)(ndir * 4));
+    e = pdb_src_read(m, (uint64_t)mapaddr * bs, map, (size_t)(ndir * 4));
     if (e != PDB_OK) return e;
     for (uint64_t k = 0; k < ndir; k++)
         if (rd32(map + 4 * k) >= nblocks) return PDB_ERR_FORMAT;
@@ -248,7 +248,7 @@ static bool sort_by_key(void *base, uint32_t n, size_t esz, Arena *tmp) {
     return true;
 }
 
-/* ---- build state ----------------------------------------------------------------------------- */
+/* ---- pdb_build state ----------------------------------------------------------------------------- */
 
 typedef struct {
     uint32_t *key;      /* name offset + 1; 0 empty */
@@ -349,7 +349,7 @@ static uint32_t file_index(Ctx *c, uint32_t nameoff) {
     const uint8_t *s = c->names.p + nameoff;
     const uint8_t *z = memchr(s, 0, c->names.n - nameoff);
     if (!z) return NO_FILE;
-    if (p->nfiles >= MAX_FILES) { p->truncated = true; return NO_FILE; }
+    if (p->nfiles >= PDB_MAX_FILES) { p->truncated = true; return NO_FILE; }
     size_t len = (size_t)(z - s);
     char *copy = arena_push(&p->_misc, len + 1);
     const char **slot = arena_push(&p->_files, sizeof *slot);
@@ -1237,14 +1237,14 @@ static void *keep_table(Pdb *p, const void *src, uint32_t n, size_t esz) {
     return d;
 }
 
-static PdbError build(Pdb *p, Msf *m) {
+static PdbError pdb_build(Pdb *p, Msf *m) {
     Ctx c;
     memset(&c, 0, sizeof c);
     c.p = p;
     c.m = m;
     if (!arena_init(&p->_funcs, (size_t)MAX_FUNCS * sizeof(PdbFunc) + 4096) ||
         !arena_init(&p->_lines, (size_t)MAX_LINES * sizeof(PdbLine) + 4096) ||
-        !arena_init(&p->_files, (size_t)MAX_FILES * sizeof(char *) + 4096) ||
+        !arena_init(&p->_files, (size_t)PDB_MAX_FILES * sizeof(char *) + 4096) ||
         !arena_init(&p->_misc, (size_t)1 << 32))
         return PDB_ERR_MEMORY;
 
@@ -1287,7 +1287,7 @@ static PdbError open_msf(Pdb *p, Msf *m) {
         arena_init(&m->isites, (size_t)MAX_SITES * sizeof(PdbSite) + 4096) &&
         arena_init(&m->iranges, (size_t)MAX_RANGES * sizeof(PdbRange) + 4096) &&
         arena_init(&m->iprocs, (size_t)MAX_SITES * sizeof(PdbInlProc) + 4096))
-        e = build(p, m);
+        e = pdb_build(p, m);
     Arena *scratch[5] = { &m->tmp, &m->sb, &m->isites, &m->iranges, &m->iprocs };
     for (int i = 0; i < 5; i++)
         if (scratch[i]->first) arena_release(scratch[i]);
