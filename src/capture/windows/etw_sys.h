@@ -13,7 +13,7 @@
  * the session and decoder need. The real one (etw_sys_win32.c) wraps advapi32
  * and builds EVENT_TRACE_PROPERTIES, CLASSIC_EVENT_ID and EVENT_TRACE_LOGFILEW
  * itself; tests inject a fake that records calls, fails on demand and replays
- * recordings (etw_raw.h) through consumer_run, so the session logic and setup
+ * recordings (tests/capture/windows/etw_raw.h) through consumer_run, so the session logic and setup
  * order are tested unelevated. Its types are plain C, no windows.h, as
  * kd_sys.h on macOS.
  *

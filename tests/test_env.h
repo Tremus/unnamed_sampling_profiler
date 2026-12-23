@@ -13,7 +13,7 @@
 #include "base/os_path.h"
 #include "base/os_proc.h"
 #ifdef _WIN32
-#include "base/win32/test_hooks.h"
+#include "win32_hooks.h"
 #else
 #include <stdlib.h>
 #include <sys/stat.h>

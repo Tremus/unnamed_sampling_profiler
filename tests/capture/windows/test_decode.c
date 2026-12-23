@@ -10,7 +10,7 @@
 #include <string.h>
 
 #include "capture/windows/decode.h"
-#include "capture/windows/etw_raw.h"
+#include "etw_raw.h"
 
 #ifndef ETWRAW_DIR
 #define ETWRAW_DIR "build"

@@ -21,7 +21,7 @@
 
 /* One event as the decoder sees it: the parts of EVENT_RECORD (evntcons.h)
  * it reads. The live layer (etw_sys_win32.c) fills it from the EVENT_RECORD
- * ProcessTrace hands over; the replay reader (etw_raw.h) from a file frame.
+ * ProcessTrace hands over; the replay reader (tests/capture/windows/etw_raw.h) from a file frame.
  * user points into the caller's memory and is valid during the call only. */
 typedef struct EtwRecord {
     uint64_t       ts;           /* EVENT_HEADER.TimeStamp: raw QPC ticks

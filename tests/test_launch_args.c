@@ -12,7 +12,7 @@
 #include "ui/recents.h"
 
 #ifdef _WIN32
-#include "base/win32/test_hooks.h"
+#include "win32_hooks.h"
 #include "test_env.h"
 #endif
 

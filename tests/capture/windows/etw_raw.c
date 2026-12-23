@@ -1,7 +1,7 @@
 /* The ETWRAWS1 replay format (etw_raw.h): etw_spike's files read as they are. The
  * EVENT_HEADER and ETW_BUFFER_CONTEXT offsets are evntcons.h's, as
  * tools/spike/etw_spike.c writes them and etw_report.c reads them. */
-#include "capture/windows/etw_raw.h"
+#include "etw_raw.h"
 
 #include <string.h>
 

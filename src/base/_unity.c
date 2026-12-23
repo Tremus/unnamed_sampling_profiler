@@ -9,7 +9,6 @@
 #include "win32/os_time.c"
 #include "win32/os_user.c"
 #include "win32/os_win.c"
-#include "win32/test_hooks.c"
 
 #else // APPLE, LINUX
 

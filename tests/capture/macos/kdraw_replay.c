@@ -1,7 +1,7 @@
 /* Replay of a kperf_spike -o trace (see kdraw_replay.h). The header layout is
  * the one tools/spike/kperf_spike.c writes; tests/capture/macos/test_decode.c reads it the same
  * way. */
-#include "capture/macos/kdraw_replay.h"
+#include "kdraw_replay.h"
 
 #include <stdbool.h>
 #include <stdio.h>

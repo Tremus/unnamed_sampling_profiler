@@ -1,4 +1,4 @@
-#include "base/win32/test_hooks.h"
+#include "win32_hooks.h"
 
 #include <stdlib.h>
 #include <windows.h>

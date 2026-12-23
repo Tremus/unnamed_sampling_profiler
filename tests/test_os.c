@@ -1,7 +1,7 @@
 /* The platform layer against the real system: threads, clocks,
  * paths, files, directories, processes. Returns the number of failed checks.
  *
- * The Windows-only parts reach the Win32 API through src/base/win32/test_hooks.h,
+ * The Windows-only parts reach the Win32 API through tests/win32_hooks.h,
  * so this file includes no windows.h. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +14,7 @@
 #include "base/os_time.h"
 
 #ifdef _WIN32
-#include "base/win32/test_hooks.h"
+#include "win32_hooks.h"
 #endif
 
 static int failures;

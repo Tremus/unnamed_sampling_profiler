@@ -14,7 +14,7 @@
 #include "base/os_time.h"
 #include "base/os_user.h"
 #include "capture/backend.h"
-#include "capture/windows/etw_raw.h"
+#include "etw_raw.h"
 #include "capture/windows/etw_sys.h"
 #include "capture/windows/etw_types.h"
 #include "capture/windows/windows_backend.h"

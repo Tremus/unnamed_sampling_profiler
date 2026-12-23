@@ -177,7 +177,7 @@ target_sources(prof_tests PRIVATE
     tests/test_os.c)
 if(WIN32)
     # Test hooks that keep windows.h out of test_os.c; not part of prof_os.
-    target_sources(prof_tests PRIVATE src/base/_unity.c)
+    target_sources(prof_tests PRIVATE tests/win32_hooks.c)
     target_link_libraries(prof_tests PRIVATE shell32)   # CommandLineToArgvW
 endif()
 target_sources(prof_tests PRIVATE
@@ -287,7 +287,7 @@ target_sources(prof_tests PRIVATE
 # The ETW decoder and replay format are plain C; build/etw_1k.raw replays where present.
 target_sources(prof_tests PRIVATE
     src/capture/windows/decode.c
-    src/capture/windows/etw_raw.c
+    tests/capture/windows/etw_raw.c
     tests/capture/windows/test_decode.c
     )
 target_compile_definitions(prof_tests PRIVATE "ETWRAW_DIR=\"${CMAKE_BINARY_DIR}\"")
@@ -495,7 +495,7 @@ if(APPLE)
     target_sources(prof_tests PRIVATE
         tests/test_resolver.c
         tests/test_unwind.c
-        src/capture/macos/kdraw_replay.c
+        tests/capture/macos/kdraw_replay.c
         )
     target_sources(prof_tests PRIVATE
         src/capture/macos/kd_session.c

@@ -1,8 +1,8 @@
-#ifndef BASE_WIN32_TEST_HOOKS_H
-#define BASE_WIN32_TEST_HOOKS_H
+#ifndef TESTS_WIN32_HOOKS_H
+#define TESTS_WIN32_HOOKS_H
 
-/* Test hooks for tests/test_os.c, so the tests need no windows.h. Not used by
- * the product. All strings are UTF-8. */
+/* Test hooks for tests/test_os.c and tests/test_launch_args.c, so the tests need
+ * no windows.h. Built into prof_tests only, never into prof_os. All strings are UTF-8. */
 
 #include <stdbool.h>
 #include <stdint.h>

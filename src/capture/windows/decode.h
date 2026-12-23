@@ -10,7 +10,7 @@
 #include "capture/windows/etw_types.h"
 
 /* ETW records to stream events (events.h). No system calls: it runs
- * on a replayed recording (etw_raw.h) as well as on the live stream. It
+ * on a replayed recording (tests/capture/windows/etw_raw.h) as well as on the live stream. It
  * decodes order, samples, switches and wake-ups, lifecycle, images, the
  * attach seed and children. Names are etw_decode_* so the macOS decoder's
  * decode_* never clash with them in a test binary.
